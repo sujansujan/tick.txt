@@ -1,10 +1,14 @@
 package com.ticktxt.app
 
+import com.ticktxt.app.core.notes.NotesRepository
+import com.ticktxt.app.core.notes.PlainTextSearchIndex
 import com.ticktxt.app.core.storage.ConflictMerger
 import com.ticktxt.app.core.todotxt.RecurrenceCalculator
 import com.ticktxt.app.core.todotxt.TodoParser
 import org.junit.jupiter.api.Assertions.*
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.io.TempDir
+import java.io.File
 import java.time.LocalDate
 import java.time.LocalTime
 
@@ -66,5 +70,70 @@ class TodoParserAndStorageTest {
         assertFalse(result.hasConflict)
         assertTrue(result.mergedText.contains("x 2026-11-01 2026-11-01 buy milk +groceries"))
         assertTrue(result.mergedText.contains("2026-11-01 synced from desktop +work"))
+    }
+
+    @Test
+    fun `3-way merge preserves duplicate tasks and blank lines without dropping them`() {
+        val base = "2026-11-01 water plants +home\n2026-11-01 water plants +home\n"
+        val local = "x 2026-11-02 2026-11-01 water plants +home\n2026-11-01 water plants +home\n"
+        val remote = "2026-11-01 water plants +home\n2026-11-01 water plants +home\n2026-11-02 new task +work\n"
+
+        val result = ConflictMerger.mergeThreeWay(base, local, remote)
+        val lines = result.mergedText.lines().filter { it.isNotBlank() }
+        assertEquals(3, lines.size)
+        assertTrue(lines.any { it.startsWith("x 2026-11-02") })
+        assertTrue(lines.any { it == "2026-11-01 water plants +home" })
+        assertTrue(lines.any { it == "2026-11-02 new task +work" })
+    }
+
+    @Test
+    fun `markCompleted replaces stale pri tag and markIncomplete rejects invalid pri values`() {
+        val stalePriTask = TodoParser.parseLine("(A) 2026-11-01 ship release pri:C")
+        val (done, _) = TodoParser.markCompleted(stalePriTask, LocalDate.of(2026, 11, 2))
+        assertEquals("A", done.getTagValue("pri"))
+
+        val invalidPriDone = TodoParser.parseLine("x 2026-11-02 2026-11-01 task with bad pri:high")
+        val reopened = TodoParser.markIncomplete(invalidPriDone)
+        assertNull(reopened.priority)
+        assertNull(reopened.getTagValue("pri"))
+    }
+
+    @Test
+    fun `recurrence preserves inline ISO time, advances absolute reminders, detaches gcal, and handles large business days`() {
+        val src = TodoParser.parseLine(
+            "2026-11-01 weekly standup +work due:2026-11-02T09:30 rem:2026-11-02@09:15/a gcal:99123 rec:+1w"
+        )
+        val (_, next) = TodoParser.markCompleted(src, LocalDate.of(2026, 11, 2))
+        assertNotNull(next)
+        assertEquals("2026-11-09T09:30", next!!.getTagValue("due"))
+        assertEquals(LocalTime.of(9, 30), next.dueTime)
+        assertEquals(listOf("2026-11-09@09:15/a"), next.reminderSpecs)
+        assertNull(next.getTagValue("gcal"))
+
+        // O(1) business-day advancement across weekends and huge counts
+        val fri = LocalDate.of(2026, 11, 6) // Friday
+        val rule1b = RecurrenceCalculator.parseRule("1b")!!
+        assertEquals(LocalDate.of(2026, 11, 9), RecurrenceCalculator.advanceDate(fri, rule1b))
+        val sat = LocalDate.of(2026, 11, 7) // Saturday
+        assertEquals(LocalDate.of(2026, 11, 9), RecurrenceCalculator.advanceDate(sat, rule1b))
+        val ruleHuge = RecurrenceCalculator.parseRule("50000b")!!
+        assertEquals(fri.plusWeeks(10000), RecurrenceCalculator.advanceDate(fri, ruleHuge))
+    }
+
+    @Test
+    fun `search index matches dirty edited tasks and exposes custom key-value tags`(@TempDir tempDir: File) {
+        val original = TodoParser.parseLine("2026-11-01 old title ref:42 +work")
+        assertEquals(listOf("ref:42"), original.customKeyValues.map { it.rawText })
+        val edited = TodoParser.withUpdatedTag(original, "due", "2026-12-25")
+
+        val idx = PlainTextSearchIndex()
+        idx.rebuildFromFiles(listOf(edited), emptyList())
+        val hits = idx.search("2026-12-25")
+        assertEquals(1, hits.size)
+
+        val notesRepo = NotesRepository(tempDir)
+        val saved = notesRepo.saveNote("spec.md", "# Spec\n- [ ] Item", listOf("2026-11-10@09:00/n"))
+        assertEquals(listOf("2026-11-10@09:00/n"), saved.reminderSpecs)
+        assertTrue(saved.rawContent.startsWith("<!-- tick: rem:2026-11-10@09:00/n -->"))
     }
 }

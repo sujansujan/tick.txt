@@ -85,6 +85,9 @@ data class TodoTask(
     val linkedNotes: List<String>
         get() = getTagValues("note")
 
+    val customKeyValues: List<RawToken.KeyValue>
+        get() = keyValues.filter { it.key !in KNOWN_METADATA_KEYS }
+
     /**
      * Stable content identity hash (ignoring completion status and line number)
      * used for 3-way conflict merging and snooze state binding.
@@ -102,4 +105,8 @@ data class TodoTask(
             }
             return TodoParser.sha256Short(core)
         }
+
+    companion object {
+        val KNOWN_METADATA_KEYS = setOf("due", "duetime", "t", "dur", "rec", "rem", "note", "pri", "gcal")
+    }
 }

@@ -9,10 +9,12 @@ import android.content.Context
 import android.content.Intent
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
+import com.ticktxt.app.core.nlp.RulesEngine
 import com.ticktxt.app.core.storage.TickStorageRepository
 import com.ticktxt.app.core.todotxt.TodoParser
 import com.ticktxt.app.ui.screens.AlarmAudioController
 import com.ticktxt.app.ui.screens.FullScreenAlarmActivity
+import com.ticktxt.app.widget.TickAsciiWidgetProvider
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -70,6 +72,10 @@ class AlarmBroadcastReceiver : BroadcastReceiver() {
         val taskId = intent.getStringExtra(ReminderScheduler.EXTRA_TASK_ID) ?: "task_id"
         val rawSpec = intent.getStringExtra(ReminderScheduler.EXTRA_RAW_SPEC) ?: "0m/n"
         val taskTitle = intent.getStringExtra(ReminderScheduler.EXTRA_TASK_TITLE) ?: "tick.txt task"
+        val parsedSpec = ReminderSpec.parse(rawSpec)
+        val effectiveType = parsedSpec?.type ?: ReminderType.fromCode(
+            intent.getStringExtra(ReminderScheduler.EXTRA_REMINDER_TYPE)
+        )
         val notifId = intent.getIntExtra(
             "extra_notif_id",
             (reminderId.hashCode() and 0x7FFFFFFF).coerceAtLeast(100)
@@ -78,10 +84,25 @@ class AlarmBroadcastReceiver : BroadcastReceiver() {
         val repo = TickStorageRepository(context)
         val tickDir = File(repo.baseDir, ".tick").apply { mkdirs() }
         val snoozeStore = SnoozeStateStore(File(tickDir, "alarm-state.json"))
+        val rules = runCatching { RulesEngine.parse(repo.loadRulesText()) }.getOrNull()
 
         when (intent.action) {
             ReminderScheduler.ACTION_FIRE_REMINDER -> {
                 snoozeStore.recordFired(taskId, rawSpec, System.currentTimeMillis())
+
+                // Silent reminders (/s) stay strictly quiet in the notification shade without waking the screen
+                if (effectiveType == ReminderType.SILENT) {
+                    postTrayNotificationOnDismiss(
+                        context = context,
+                        reminderId = reminderId,
+                        taskId = taskId,
+                        rawSpec = rawSpec,
+                        taskTitle = taskTitle,
+                        notifId = notifId,
+                        attachFullScreenIntent = false
+                    )
+                    return
+                }
 
                 // Make sure no tray notification is showing while the Full-Screen UI is active
                 nm.cancel(notifId)
@@ -95,12 +116,12 @@ class AlarmBroadcastReceiver : BroadcastReceiver() {
                     putExtra(ReminderScheduler.EXTRA_TASK_ID, taskId)
                     putExtra(ReminderScheduler.EXTRA_RAW_SPEC, rawSpec)
                     putExtra(ReminderScheduler.EXTRA_TASK_TITLE, taskTitle)
-                    putExtra(ReminderScheduler.EXTRA_REMINDER_TYPE, "n")
+                    putExtra(ReminderScheduler.EXTRA_REMINDER_TYPE, effectiveType.code)
                     putExtra("extra_notif_id", notifId)
                 }
 
                 val launchedDirectly = withContext(Dispatchers.Main) {
-                    AlarmAudioController.playSystemNotificationBeepOnce(context)
+                    AlarmAudioController.playForSpec(context, parsedSpec)
                     context.sendBroadcast(
                         Intent(ReminderScheduler.ACTION_ALARM_FIRED_UI).apply {
                             setPackage(context.packageName)
@@ -108,6 +129,7 @@ class AlarmBroadcastReceiver : BroadcastReceiver() {
                             putExtra(ReminderScheduler.EXTRA_TASK_ID, taskId)
                             putExtra(ReminderScheduler.EXTRA_RAW_SPEC, rawSpec)
                             putExtra(ReminderScheduler.EXTRA_TASK_TITLE, taskTitle)
+                            putExtra(ReminderScheduler.EXTRA_REMINDER_TYPE, effectiveType.code)
                             putExtra("extra_notif_id", notifId)
                         }
                     )
@@ -144,15 +166,26 @@ class AlarmBroadcastReceiver : BroadcastReceiver() {
             ReminderScheduler.ACTION_SNOOZE_REMINDER -> {
                 withContext(Dispatchers.Main) { AlarmAudioController.stopAll() }
                 val preset = intent.getStringExtra(ReminderScheduler.EXTRA_SNOOZE_PRESET) ?: "10m"
-                val targetZdt = ReminderScheduleCalculator.computeSnoozeTarget(ZonedDateTime.now(), preset)
+                val morningDefault = rules?.morningTime ?: java.time.LocalTime.of(9, 0)
+                val maxAllowed = parsedSpec?.maxSnoozes ?: rules?.maxSnoozes ?: 5
+                val targetZdt = ReminderScheduleCalculator.computeSnoozeTarget(ZonedDateTime.now(), preset, morningDefault)
                 val targetEpochMs = targetZdt.toInstant().toEpochMilli()
-                snoozeStore.recordSnooze(taskId, rawSpec, targetEpochMs, 99)
+                val allowed = snoozeStore.recordSnooze(taskId, rawSpec, targetEpochMs, maxAllowed)
+                if (!allowed) {
+                    context.sendBroadcast(
+                        Intent(ReminderScheduler.ACTION_TASKS_UPDATED).apply {
+                            setPackage(context.packageName)
+                            putExtra("extra_status_msg", "[!] Max snoozes reached ($maxAllowed)")
+                        }
+                    )
+                    return
+                }
                 ReminderScheduler(context).scheduleRaw(
                     reminderId = reminderId,
                     taskStableId = taskId,
                     rawSpec = rawSpec,
                     taskDescription = taskTitle,
-                    typeCode = "n",
+                    typeCode = effectiveType.code,
                     triggerEpochMs = targetEpochMs
                 )
                 nm.cancel(notifId)
@@ -168,19 +201,32 @@ class AlarmBroadcastReceiver : BroadcastReceiver() {
             ReminderScheduler.ACTION_MARK_DONE -> {
                 withContext(Dispatchers.Main) { AlarmAudioController.stopAll() }
                 snoozeStore.acknowledgeAndDismiss(taskId, rawSpec)
-                val currentTasks = repo.loadTasks()
-                val updated = mutableListOf<com.ticktxt.app.core.todotxt.TodoTask>()
-                for (t in currentTasks) {
-                    if (!t.isCompleted && (t.stableId == taskId || t.description.equals(taskTitle, ignoreCase = true))) {
-                        val (doneTask, nextRec) = TodoParser.markCompleted(t, LocalDate.now())
-                        updated.add(doneTask)
-                        if (nextRec != null) updated.add(nextRec)
-                    } else {
-                        updated.add(t)
+                if (!taskId.startsWith("note:")) {
+                    val currentTasks = repo.loadTasks()
+                    val targetIdx = currentTasks.indexOfFirst { !it.isCompleted && it.stableId == taskId }
+                        .takeIf { it >= 0 }
+                        ?: currentTasks.indexOfFirst { !it.isCompleted && it.description.equals(taskTitle, ignoreCase = true) }
+                    if (targetIdx >= 0) {
+                        val updated = mutableListOf<com.ticktxt.app.core.todotxt.TodoTask>()
+                        for ((idx, t) in currentTasks.withIndex()) {
+                            if (idx == targetIdx) {
+                                val (doneTask, nextRec) = TodoParser.markCompleted(t, LocalDate.now())
+                                updated.add(doneTask)
+                                if (nextRec != null) updated.add(nextRec)
+                            } else {
+                                updated.add(t)
+                            }
+                        }
+                        val saved = repo.saveTasks(updated)
+                        val notes = repo.loadNotes()
+                        ReminderScheduler(context).syncTaskSchedules(
+                            tasks = saved,
+                            now = ZonedDateTime.now(),
+                            notes = notes
+                        )
+                        TickAsciiWidgetProvider.refreshAllWidgets(context)
                     }
                 }
-                repo.saveTasks(updated)
-                ReminderScheduler(context).syncTaskSchedules(updated, ZonedDateTime.now())
                 nm.cancel(notifId)
                 context.sendBroadcast(
                     Intent(ReminderScheduler.ACTION_TASKS_UPDATED).apply {
@@ -237,6 +283,7 @@ class AlarmBroadcastReceiver : BroadcastReceiver() {
             val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
             ensureChannel(context, nm)
 
+            val parsedTypeCode = ReminderSpec.parse(rawSpec)?.type?.code ?: "n"
             val fullScreenIntent = Intent(context, FullScreenAlarmActivity::class.java).apply {
                 flags = Intent.FLAG_ACTIVITY_NEW_TASK or
                     Intent.FLAG_ACTIVITY_CLEAR_TOP or
@@ -246,7 +293,7 @@ class AlarmBroadcastReceiver : BroadcastReceiver() {
                 putExtra(ReminderScheduler.EXTRA_TASK_ID, taskId)
                 putExtra(ReminderScheduler.EXTRA_RAW_SPEC, rawSpec)
                 putExtra(ReminderScheduler.EXTRA_TASK_TITLE, taskTitle)
-                putExtra(ReminderScheduler.EXTRA_REMINDER_TYPE, "n")
+                putExtra(ReminderScheduler.EXTRA_REMINDER_TYPE, parsedTypeCode)
                 putExtra("extra_notif_id", notifId)
             }
 
@@ -264,7 +311,7 @@ class AlarmBroadcastReceiver : BroadcastReceiver() {
                     putExtra(ReminderScheduler.EXTRA_TASK_ID, taskId)
                     putExtra(ReminderScheduler.EXTRA_RAW_SPEC, rawSpec)
                     putExtra(ReminderScheduler.EXTRA_TASK_TITLE, taskTitle)
-                    putExtra(ReminderScheduler.EXTRA_REMINDER_TYPE, "n")
+                    putExtra(ReminderScheduler.EXTRA_REMINDER_TYPE, parsedTypeCode)
                     putExtra("extra_notif_id", notifId)
                     if (preset != null) putExtra(ReminderScheduler.EXTRA_SNOOZE_PRESET, preset)
                 }

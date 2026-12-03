@@ -2,7 +2,6 @@ package com.ticktxt.app.ui.screens
 
 import android.Manifest
 import android.app.Activity
-import android.app.NotificationManager
 import android.content.BroadcastReceiver
 import android.content.Context
 import android.content.Intent
@@ -48,6 +47,7 @@ import androidx.compose.material3.rememberSwipeToDismissBoxState
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
@@ -78,19 +78,10 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
-import com.ticktxt.app.core.calendar.GoogleCalendarSyncManager
-import com.ticktxt.app.core.nlp.RulesEngine
 import com.ticktxt.app.core.nlp.SmartAddParser
-import com.ticktxt.app.core.nlp.TickRulesConfig
-import com.ticktxt.app.core.notes.NoteFile
 import com.ticktxt.app.core.notes.NotesRepository
 import com.ticktxt.app.core.notes.PlainTextSearchIndex
-import com.ticktxt.app.core.reminders.AlarmBroadcastReceiver
-import com.ticktxt.app.core.reminders.ReminderScheduleCalculator
 import com.ticktxt.app.core.reminders.ReminderScheduler
-import com.ticktxt.app.core.storage.PersistedSettings
-import com.ticktxt.app.core.storage.TickStorageRepository
-import com.ticktxt.app.core.todotxt.RawToken
 import com.ticktxt.app.core.todotxt.TodoParser
 import com.ticktxt.app.core.todotxt.TodoTask
 import com.ticktxt.app.ui.ascii.AsciiBoxBodyRow
@@ -102,7 +93,6 @@ import com.ticktxt.app.ui.ascii.AsciiSectionDivider
 import com.ticktxt.app.ui.ascii.AsciiTitledTopBorder
 import com.ticktxt.app.ui.ascii.PlainTextSportsAscii
 import com.ticktxt.app.ui.ascii.rememberTickHaptics
-import com.ticktxt.app.ui.ascii.toggleMarkdownCheckboxAtLine
 import com.ticktxt.app.ui.components.AddTaskDialog
 import com.ticktxt.app.ui.components.EditTaskDialog
 import com.ticktxt.app.ui.components.KeepAsciiMarkdownCard
@@ -112,7 +102,6 @@ import com.ticktxt.app.ui.components.TagsFilterDialog
 import com.ticktxt.app.ui.components.UsableTaskCard
 import com.ticktxt.app.ui.theme.LocalTickFontFamily
 import com.ticktxt.app.ui.theme.LocalTickPalette
-import com.ticktxt.app.widget.TickAsciiWidgetProvider
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -120,11 +109,10 @@ import kotlinx.coroutines.withContext
 import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.LocalTime
-import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 import java.util.Locale
 
-private const val NEW_NOTE_SENTINEL = "__NEW_NOTE__"
+internal const val NEW_NOTE_SENTINEL = "__NEW_NOTE__"
 
 data class ActiveAlarmPayload(
     val reminderId: String,
@@ -142,12 +130,10 @@ private sealed class TaskListEntry(val listKey: String) {
 @OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
 @Composable
 fun MainScreen(
-    storageRepo: TickStorageRepository,
-    settings: PersistedSettings,
+    viewModel: TickViewModel,
     initialSharedText: String? = null,
     quickAddNonce: Int = 0,
-    onConsumeSharedText: () -> Unit = {},
-    onUpdateSettings: (PersistedSettings) -> Unit
+    onConsumeSharedText: () -> Unit = {}
 ) {
     val context = LocalContext.current
     val lifecycleOwner = LocalLifecycleOwner.current
@@ -158,47 +144,35 @@ fun MainScreen(
     val palette = LocalTickPalette.current
     val appFont = LocalTickFontFamily.current
     val monoFont = FontFamily.Monospace
+
+    val uiState by viewModel.uiState.collectAsState()
+    val settings = uiState.settings
+    val tasks = uiState.tasks
+    val doneLines = uiState.doneLines
+    val activeRules = uiState.activeRules
+    val notes = uiState.notes
+    val backupCount = uiState.backupCount
+    val isInitialLoadDone = uiState.isInitialLoadDone
+    val activeFilter = uiState.activeFilter
+    val notesTwoColumnMode = uiState.notesTwoColumnMode
+    val showSearchBar = uiState.showSearchBar
+    val searchQuery = uiState.searchQuery
+    val statusBanner = uiState.statusBanner
+    val undoSnapshot = uiState.undoSnapshot
+    val activeAlarmOverlay = uiState.activeAlarmOverlay
     val fontScaleSp = settings.fontSizeSp
 
-    // Loaded asynchronously off the main thread in LaunchedEffect(Unit)
-    var tasks by remember { mutableStateOf<List<TodoTask>>(emptyList()) }
-    var doneLines by remember { mutableStateOf<List<String>>(emptyList()) }
-    var rulesText by remember { mutableStateOf(TickRulesConfig.DEFAULT_RULES_FILE_CONTENT) }
-    var notes by remember { mutableStateOf<List<NoteFile>>(emptyList()) }
-    var backupCount by remember { mutableIntStateOf(0) }
-    var isInitialLoadDone by remember { mutableStateOf(false) }
-
-    val activeRules = remember(rulesText, settings.defaultTimedReminder, settings.defaultDateOnlyReminder, tasks, doneLines) {
-        val base = RulesEngine.parse(rulesText).copy(
-            timedReminderDefault = settings.defaultTimedReminder,
-            dateOnlyReminderDefault = settings.defaultDateOnlyReminder
-        )
-        RulesEngine.withHistoricalLearning(base, tasks, doneLines)
-    }
-
-    var notesTwoColumnMode by remember { mutableStateOf(true) }
-    var activeNotePopupFilename by remember { mutableStateOf<String?>(null) }
-    var noteEditMode by remember { mutableStateOf(false) }
-    var noteDraftName by remember { mutableStateOf("") }
-    var noteDraftText by remember { mutableStateOf("") }
-    var undoDeletedNote by remember { mutableStateOf<Pair<String, String>?>(null) }
-
-    // In-app plain-text file editor for `tick.rules.txt` and raw `todo.txt`
-    var rawEditorKind by remember { mutableStateOf<String?>(null) } // "rules" or "todo"
-    var rawEditorDraft by remember { mutableStateOf("") }
-
-    // Tactile check-off flash & long-press inline quick triage state
+    // Ephemeral UI-only state
     var completingFlashKeys by remember { mutableStateOf(setOf<String>()) }
     var expandedTriageKey by remember { mutableStateOf<String?>(null) }
+    var showEditDueDateWheel by remember { mutableStateOf(false) }
+    var showAddDueDateWheel by remember { mutableStateOf(false) }
+    var showTagsPopup by remember { mutableStateOf(false) }
 
-    // Pager for swiping between tabs (0 = Tasks, 1 = Notes, 2 = Settings)
     val pagerState = rememberPagerState(initialPage = 0, pageCount = { 3 })
-    var activeFilter by remember { mutableStateOf("open") }
-
-    // Inline Search Bar (`[/]`) powered by PlainTextSearchIndex
-    var showSearchBar by remember { mutableStateOf(false) }
-    var searchQuery by remember { mutableStateOf("") }
     val searchFocusRequester = remember { FocusRequester() }
+    val addInputFocusRequester = remember { FocusRequester() }
+
     val searchIndex = remember(tasks, notes) {
         PlainTextSearchIndex().apply { rebuildFromFiles(tasks, notes) }
     }
@@ -231,30 +205,15 @@ fun MainScreen(
     fun updateFilterWithHistory(newFilter: String) {
         if (newFilter != activeFilter) {
             previousPlace = Pair(pagerState.currentPage, activeFilter)
-            activeFilter = newFilter
+            viewModel.setActiveFilter(newFilter)
             expandedTriageKey = null
         }
     }
 
-    // Modal state
-    var editingTask by remember { mutableStateOf<TodoTask?>(null) }
-    var editingTaskDraft by remember { mutableStateOf("") }
-    var showEditDueDateWheel by remember { mutableStateOf(false) }
-
-    var showAddTaskPopup by remember { mutableStateOf(false) }
-    var smartInput by remember { mutableStateOf("") }
-    var addTaskPriority by remember { mutableStateOf<Char?>(null) }
-    var disabledSpans by remember { mutableStateOf(setOf<String>()) }
-    var dismissedInferredTags by remember { mutableStateOf(setOf<String>()) }
-    var showAddDueDateWheel by remember { mutableStateOf(false) }
-    var sessionAddedCount by remember { mutableIntStateOf(0) }
-
     // Handle incoming Android Share / CREATE_NOTE intents
     LaunchedEffect(initialSharedText) {
         if (!initialSharedText.isNullOrBlank()) {
-            smartInput = initialSharedText
-            sessionAddedCount = 0
-            showAddTaskPopup = true
+            viewModel.openAddTaskPopup(prefillText = initialSharedText)
             onConsumeSharedText()
         }
     }
@@ -262,27 +221,20 @@ fun MainScreen(
     // Handle Widget / App Shortcut / Quick Settings Tile direct launch into Smart Add
     LaunchedEffect(quickAddNonce) {
         if (quickAddNonce > 0) {
-            sessionAddedCount = 0
-            showAddTaskPopup = true
+            viewModel.openAddTaskPopup()
             pagerState.scrollToPage(0)
         }
     }
 
     // Auto-Focus Keyboard when `[+ Add]` Popup opens
-    val addInputFocusRequester = remember { FocusRequester() }
-    LaunchedEffect(showAddTaskPopup, showAddDueDateWheel) {
-        if (showAddTaskPopup && !showAddDueDateWheel) {
+    LaunchedEffect(uiState.showAddTaskPopup, showAddDueDateWheel) {
+        if (uiState.showAddTaskPopup && !showAddDueDateWheel) {
             delay(80L)
             runCatching { addInputFocusRequester.requestFocus() }
         }
     }
 
-    var showTagsPopup by remember { mutableStateOf(false) }
-    var activeAlarmOverlay by remember { mutableStateOf<ActiveAlarmPayload?>(null) }
-    var undoSnapshot by remember { mutableStateOf<List<TodoTask>?>(null) }
-    var statusBanner by remember { mutableStateOf<String?>(null) }
-
-    // One-Tap Voice-to-Smart-Add launcher (Android built-in speech recognizer, zero dependencies)
+    // One-Tap Voice-to-Smart-Add launcher
     val voiceInputLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.StartActivityForResult()
     ) { result ->
@@ -293,7 +245,7 @@ fun MainScreen(
                 ?.trim()
             if (!spoken.isNullOrEmpty()) {
                 haptics.confirm()
-                smartInput = if (smartInput.isBlank()) spoken else "$smartInput $spoken"
+                viewModel.appendSpokenInput(spoken)
             }
         }
     }
@@ -309,7 +261,7 @@ fun MainScreen(
         }.getOrDefault(false)
         if (!launched) {
             haptics.reject()
-            statusBanner = "[!] Voice input unavailable on this device"
+            viewModel.showStatus("[!] Voice input unavailable on this device")
         }
     }
 
@@ -324,278 +276,36 @@ fun MainScreen(
         }
     }
 
-    LaunchedEffect(statusBanner) {
-        if (statusBanner != null) {
-            delay(3500L)
-            statusBanner = null
-        }
-    }
-
-    val scheduler = remember { ReminderScheduler(context) }
-    val gcalManager = remember { GoogleCalendarSyncManager(context) }
-
-    // Off-main-thread initial hydration
-    LaunchedEffect(Unit) {
-        val (res, latestBaks) = withContext(Dispatchers.IO) {
-            val loaded = storageRepo.loadAllFromSafFolder()
-            val baks = storageRepo.getTodoBackupCount()
-            scheduler.syncTaskSchedules(loaded.tasks, ZonedDateTime.now())
-            loaded to baks
-        }
-        tasks = res.tasks
-        doneLines = res.doneLines
-        rulesText = res.rulesText
-        notes = res.notes
-        backupCount = latestBaks
-        isInitialLoadDone = true
-    }
-
     val calendarPermissionLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.RequestMultiplePermissions()
     ) { perms ->
         val granted = perms[Manifest.permission.WRITE_CALENDAR] == true
         if (granted) {
-            coroutineScope.launch(Dispatchers.IO) {
-                val (syncedList, count) = gcalManager.syncAllDueTasks(tasks)
-                val merged = storageRepo.saveTasks(syncedList)
-                withContext(Dispatchers.Main) {
-                    tasks = merged
-                    statusBanner = "[# GCal] Synced $count task(s)"
-                }
-            }
+            viewModel.syncAllToGoogleCalendar()
         } else {
             haptics.reject()
-            statusBanner = "[!] Calendar permission needed"
+            viewModel.showStatus("[!] Calendar permission needed")
         }
     }
 
-    fun cancelShadeNotification(notifId: Int) {
-        runCatching {
-            val nm = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
-            nm.cancel(notifId)
-        }
-    }
-
-    fun triggerFullNotification(
-        taskTitle: String,
-        rawSpec: String = "0m/n",
-        taskId: String = "immediate"
-    ) {
-        val remId = "$taskId|$rawSpec"
-        val notifId = (remId.hashCode() and 0x7FFFFFFF).coerceAtLeast(100)
-        cancelShadeNotification(notifId)
-        AlarmAudioController.playSystemNotificationBeepOnce(context)
-        activeAlarmOverlay = ActiveAlarmPayload(
-            reminderId = remId,
-            taskId = taskId,
-            taskTitle = taskTitle,
-            rawSpec = rawSpec,
-            notifId = notifId
-        )
-    }
-
-    fun scheduleExactDelayNotification(task: TodoTask, delayMs: Long, rawSpec: String = "0m/n") {
-        val safeDelay = delayMs.coerceAtLeast(1_000L)
-        val targetEpochMs = System.currentTimeMillis() + safeDelay
-        val typeCode = rawSpec.substringAfter("/", "n").take(1).ifEmpty { "n" }
-        scheduler.scheduleRaw(
-            reminderId = "${task.stableId}|$rawSpec",
-            taskStableId = task.stableId,
-            rawSpec = rawSpec,
-            taskDescription = task.description,
-            typeCode = typeCode,
-            triggerEpochMs = targetEpochMs
-        )
-    }
-
-    fun learnRuleFromSavedTask(task: TodoTask, dismissed: Set<String> = emptySet()) {
-        val updatedRules = RulesEngine.learnFromTask(rulesText, task, dismissed)
-        if (updatedRules != rulesText) {
-            rulesText = updatedRules
-            coroutineScope.launch(Dispatchers.IO) {
-                storageRepo.saveRulesText(updatedRules)
-            }
-        }
-    }
-
-    fun persistAndSchedule(
-        updatedTasks: List<TodoTask>,
-        exactDelayMillisForLastTask: Long? = null,
-        lastTaskRawSpec: String = "0m/n",
-        syncLastToCalendar: Boolean = false
-    ) {
-        val numbered = updatedTasks.mapIndexed { idx, t -> t.copy(lineNumber = idx + 1) }
-        tasks = numbered
-
-        if (exactDelayMillisForLastTask != null && numbered.isNotEmpty()) {
-            scheduleExactDelayNotification(numbered.last(), exactDelayMillisForLastTask, lastTaskRawSpec)
-        }
-
-        coroutineScope.launch(Dispatchers.IO) {
-            var finalTasks = numbered
-            if (syncLastToCalendar && settings.autoSyncGoogleCalendar && finalTasks.isNotEmpty()) {
-                val last = finalTasks.last()
-                if (last.dueDate != null && gcalManager.hasCalendarPermissions()) {
-                    val (syncedLast, _) = gcalManager.syncTaskToGoogleCalendar(last)
-                    finalTasks = finalTasks.dropLast(1) + syncedLast
-                }
-            }
-            val mergedTasks = storageRepo.saveTasks(finalTasks)
-            val latestBaks = storageRepo.getTodoBackupCount()
-            val tasksToSync = if (exactDelayMillisForLastTask != null && mergedTasks.isNotEmpty()) {
-                mergedTasks.dropLast(1)
-            } else {
-                mergedTasks
-            }
-            scheduler.syncTaskSchedules(tasksToSync, ZonedDateTime.now())
-            TickAsciiWidgetProvider.refreshAllWidgets(context)
-            withContext(Dispatchers.Main) {
-                if (mergedTasks != tasks) {
-                    tasks = mergedTasks
-                }
-                backupCount = latestBaks
-            }
-        }
-    }
-
-    fun bumpTaskDueDateByOneDay(task: TodoTask, currentList: List<TodoTask>) {
-        val today = LocalDate.now()
-        val baseDate = task.dueDate?.takeIf { !it.isBefore(today) } ?: today
-        val nextDue = baseDate.plusDays(1)
-        val bumped = TodoParser.withUpdatedTag(task, "due", nextDue.toString())
-        undoSnapshot = currentList
-        persistAndSchedule(currentList.map { if (it.lineNumber == task.lineNumber) bumped else it })
-        statusBanner = "[+1d] ${task.description} -> $nextDue"
-    }
+    val latestTasks by rememberUpdatedState(tasks)
 
     fun toggleTaskCompletionWithFlash(task: TodoTask) {
         val flashKey = "${task.lineNumber}:${task.rawLine}"
         if (task.isCompleted) {
             haptics.toggle()
-            undoSnapshot = tasks
-            val reopened = TodoParser.markIncomplete(task)
-            persistAndSchedule(tasks.map { if (it.lineNumber == task.lineNumber) reopened else it })
-            statusBanner = "[< Reopen] ${task.description}"
+            viewModel.completeOrReopenTask(task)
         } else {
             if (flashKey in completingFlashKeys) return
             haptics.confirm()
             completingFlashKeys = completingFlashKeys + flashKey
             coroutineScope.launch {
                 delay(240L)
-                val currentList = tasks
-                val stillPresent = currentList.firstOrNull { it.lineNumber == task.lineNumber && !it.isCompleted }
+                val stillPresent = latestTasks.firstOrNull { it.lineNumber == task.lineNumber && !it.isCompleted }
                 if (stillPresent != null) {
-                    undoSnapshot = currentList
-                    val (doneTask, nextRec) = TodoParser.markCompleted(stillPresent, LocalDate.now())
-                    val nextList = currentList.map {
-                        if (it.lineNumber == stillPresent.lineNumber) doneTask else it
-                    } + listOfNotNull(nextRec?.copy(lineNumber = currentList.size + 1))
-                    persistAndSchedule(nextList)
+                    viewModel.completeOrReopenTask(stillPresent)
                 }
                 completingFlashKeys = completingFlashKeys - flashKey
-            }
-        }
-    }
-
-    fun reloadAllFromSafOrDisk(customSafUriStr: String? = null, switchToTasksTab: Boolean = false) {
-        coroutineScope.launch(Dispatchers.IO) {
-            val res = storageRepo.loadAllFromSafFolder(customSafUriStr)
-            val latestBaks = storageRepo.getTodoBackupCount()
-            scheduler.syncTaskSchedules(res.tasks, ZonedDateTime.now(), forceAll = true)
-            TickAsciiWidgetProvider.refreshAllWidgets(context)
-            withContext(Dispatchers.Main) {
-                tasks = res.tasks
-                doneLines = res.doneLines
-                rulesText = res.rulesText
-                notes = res.notes
-                backupCount = latestBaks
-                activeNotePopupFilename = null
-                noteEditMode = false
-                statusBanner = "[/ Folder] Loaded ${res.tasks.size} task(s), ${res.notes.size} note(s)"
-                if (switchToTasksTab) {
-                    pagerState.animateScrollToPage(0)
-                }
-            }
-        }
-    }
-
-    fun openNoteInPopup(note: NoteFile, startInEditMode: Boolean = false) {
-        haptics.tap()
-        activeNotePopupFilename = note.filename
-        noteDraftName = note.filename
-        noteDraftText = note.bodyContent
-        noteEditMode = startInEditMode
-    }
-
-    fun openLinkedNoteByName(rawNoteRef: String) {
-        val normalized = NotesRepository.toHumanReadableFilename(rawNoteRef, ".md")
-        val target = notes.firstOrNull {
-            it.filename.equals(rawNoteRef, ignoreCase = true) ||
-                it.filename.equals(normalized, ignoreCase = true)
-        }
-        if (target != null) {
-            openNoteInPopup(target, startInEditMode = false)
-        } else {
-            haptics.tap()
-            activeNotePopupFilename = NEW_NOTE_SENTINEL
-            noteDraftName = normalized
-            noteDraftText = "# ${normalized.substringBeforeLast('.')}\n\n"
-            noteEditMode = true
-        }
-    }
-
-    fun createAndOpenNewMarkdownNote() {
-        haptics.tap()
-        activeNotePopupFilename = NEW_NOTE_SENTINEL
-        noteDraftName = ""
-        noteDraftText = ""
-        noteEditMode = true
-    }
-
-    fun commitNoteDraftAndClose(closePopup: Boolean = true) {
-        val currentOrigin = activeNotePopupFilename ?: return
-        val trimmedTitle = noteDraftName.trim()
-        val trimmedBody = noteDraftText.trim()
-
-        if (currentOrigin == NEW_NOTE_SENTINEL && trimmedTitle.isEmpty() && trimmedBody.isEmpty()) {
-            if (closePopup) {
-                noteEditMode = false
-                activeNotePopupFilename = null
-            }
-            return
-        }
-
-        haptics.confirm()
-        val derivedNameSource = when {
-            trimmedTitle.isNotEmpty() -> trimmedTitle
-            currentOrigin != NEW_NOTE_SENTINEL -> currentOrigin
-            else -> {
-                trimmedBody.lines().firstOrNull { it.isNotBlank() }
-                    ?.trimStart('#', '-', '*', '>', ' ')
-                    ?.take(28)
-                    ?.ifBlank { "note-${notes.size + 1}" }
-                    ?: "note-${notes.size + 1}"
-            }
-        }
-        val safeTargetName = NotesRepository.toHumanReadableFilename(derivedNameSource, ".md")
-        val bodyToSave = noteDraftText
-
-        if (closePopup) {
-            noteEditMode = false
-            activeNotePopupFilename = null
-        } else {
-            noteEditMode = false
-            activeNotePopupFilename = safeTargetName
-            noteDraftName = safeTargetName
-        }
-
-        coroutineScope.launch(Dispatchers.IO) {
-            if (currentOrigin != NEW_NOTE_SENTINEL && !currentOrigin.equals(safeTargetName, ignoreCase = true)) {
-                storageRepo.deleteNote(currentOrigin)
-            }
-            val saved = storageRepo.saveNote(safeTargetName, bodyToSave)
-            withContext(Dispatchers.Main) {
-                notes = saved
             }
         }
     }
@@ -604,39 +314,11 @@ fun MainScreen(
         val observer = LifecycleEventObserver { _, event ->
             if (event == Lifecycle.Event.ON_STOP) {
                 isAppResumed = false
-                val originNote = activeNotePopupFilename
-                val shouldSaveNote = originNote != null && (noteDraftName.isNotBlank() || noteDraftText.isNotBlank())
-                if (shouldSaveNote && originNote != null) {
-                    val draftName = noteDraftName
-                    val draftText = noteDraftText
-                    coroutineScope.launch(Dispatchers.IO) {
-                        val targetName = NotesRepository.toHumanReadableFilename(
-                            draftName.ifBlank { if (originNote != NEW_NOTE_SENTINEL) originNote else "note" },
-                            ".md"
-                        )
-                        if (originNote != NEW_NOTE_SENTINEL && !originNote.equals(targetName, ignoreCase = true)) {
-                            storageRepo.deleteNote(originNote)
-                        }
-                        storageRepo.saveNote(targetName, draftText)
-                    }
-                }
+                viewModel.autosaveOpenNoteOnStop()
             } else if (event == Lifecycle.Event.ON_RESUME) {
                 isAppResumed = true
                 currentNow = LocalDateTime.now()
-                if (isInitialLoadDone) {
-                    coroutineScope.launch(Dispatchers.IO) {
-                        val res = storageRepo.loadAllFromSafFolder()
-                        val latestBaks = storageRepo.getTodoBackupCount()
-                        scheduler.syncTaskSchedules(res.tasks, ZonedDateTime.now())
-                        withContext(Dispatchers.Main) {
-                            tasks = res.tasks
-                            doneLines = res.doneLines
-                            rulesText = res.rulesText
-                            notes = res.notes
-                            backupCount = latestBaks
-                        }
-                    }
-                }
+                viewModel.refreshOnResume()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
@@ -649,14 +331,7 @@ fun MainScreen(
                 when (intent?.action) {
                     ReminderScheduler.ACTION_TASKS_UPDATED -> {
                         val msg = intent.getStringExtra("extra_status_msg") ?: "Updated todo.txt"
-                        coroutineScope.launch(Dispatchers.IO) {
-                            val freshTasks = storageRepo.loadTasks()
-                            TickAsciiWidgetProvider.refreshAllWidgets(context)
-                            withContext(Dispatchers.Main) {
-                                tasks = freshTasks
-                                statusBanner = msg
-                            }
-                        }
+                        viewModel.refreshTasksFromBroadcast(msg)
                     }
                     ReminderScheduler.ACTION_ALARM_FIRED_UI -> {
                         val remId = intent.getStringExtra(ReminderScheduler.EXTRA_REMINDER_ID) ?: "notif"
@@ -664,8 +339,7 @@ fun MainScreen(
                         val spec = intent.getStringExtra(ReminderScheduler.EXTRA_RAW_SPEC) ?: "0m/n"
                         val title = intent.getStringExtra(ReminderScheduler.EXTRA_TASK_TITLE) ?: "scheduled task"
                         val nId = intent.getIntExtra("extra_notif_id", (remId.hashCode() and 0x7FFFFFFF).coerceAtLeast(100))
-                        cancelShadeNotification(nId)
-                        activeAlarmOverlay = ActiveAlarmPayload(remId, tId, title, spec, nId)
+                        viewModel.showAlarmOverlayFromBroadcast(ActiveAlarmPayload(remId, tId, title, spec, nId))
                     }
                 }
             }
@@ -686,42 +360,24 @@ fun MainScreen(
         when {
             showEditDueDateWheel -> showEditDueDateWheel = false
             showAddDueDateWheel -> showAddDueDateWheel = false
-            rawEditorKind != null -> rawEditorKind = null
-            activeAlarmOverlay != null -> {
-                val alarm = activeAlarmOverlay!!
-                AlarmAudioController.stopAll()
-                AlarmBroadcastReceiver.postTrayNotificationOnDismiss(
-                    context = context,
-                    reminderId = alarm.reminderId,
-                    taskId = alarm.taskId,
-                    rawSpec = alarm.rawSpec,
-                    taskTitle = alarm.taskTitle,
-                    notifId = alarm.notifId
-                )
-                activeAlarmOverlay = null
-            }
-            editingTask != null -> editingTask = null
-            showAddTaskPopup -> {
-                showAddTaskPopup = false
-                sessionAddedCount = 0
-            }
-            activeNotePopupFilename != null -> commitNoteDraftAndClose(closePopup = true)
+            uiState.rawEditorKind != null -> viewModel.closeRawEditor()
+            activeAlarmOverlay != null -> viewModel.dismissAlarmOverlayToTray()
+            uiState.editingTask != null -> viewModel.closeEditTask()
+            uiState.showAddTaskPopup -> viewModel.closeAddTaskPopup()
+            uiState.activeNotePopupFilename != null -> viewModel.commitNoteDraftAndClose(closePopup = true)
             showTagsPopup -> showTagsPopup = false
             expandedTriageKey != null -> expandedTriageKey = null
-            showSearchBar -> {
-                searchQuery = ""
-                showSearchBar = false
-            }
+            showSearchBar -> viewModel.setShowSearchBar(false)
             previousPlace != null && (previousPlace!!.first != pagerState.currentPage || previousPlace!!.second != activeFilter) -> {
                 val (prevPage, prevFilter) = previousPlace!!
                 previousPlace = null
-                activeFilter = prevFilter
+                viewModel.setActiveFilter(prevFilter)
                 lastCommittedPage = prevPage
                 coroutineScope.launch { pagerState.animateScrollToPage(prevPage) }
             }
             pagerState.currentPage != 0 || activeFilter != "open" -> {
                 previousPlace = null
-                activeFilter = "open"
+                viewModel.setActiveFilter("open")
                 lastCommittedPage = 0
                 coroutineScope.launch { pagerState.animateScrollToPage(0) }
             }
@@ -740,84 +396,28 @@ fun MainScreen(
                 )
             }
             val uriStr = uri.toString()
-            onUpdateSettings(settings.copy(customSafUri = uriStr))
-            reloadAllFromSafOrDisk(customSafUriStr = uriStr, switchToTasksTab = true)
+            viewModel.updateSettings(settings.copy(customSafUri = uriStr))
+            viewModel.reloadAllFromSafOrDisk(customSafUriStr = uriStr) {
+                coroutineScope.launch { pagerState.animateScrollToPage(0) }
+            }
         }
     }
 
-    val parsePreview = remember(smartInput, disabledSpans, activeRules, currentNow) {
-        if (smartInput.isBlank()) null
-        else SmartAddParser.parse(smartInput, currentNow, activeRules, disabledSpans)
+    val parsePreview = remember(uiState.smartInput, uiState.disabledSpans, activeRules, currentNow) {
+        if (uiState.smartInput.isBlank()) null
+        else SmartAddParser.parse(uiState.smartInput, currentNow, activeRules, uiState.disabledSpans)
     }
 
-    fun submitSmartAdd(keepOpen: Boolean = false) {
+    fun handleSubmitSmartAdd(keepOpen: Boolean) {
         val res = parsePreview ?: return
         haptics.confirm()
-        if (res.isNoteCapture) {
-            val fn = NotesRepository.toHumanReadableFilename(res.noteTitle ?: "quick-note", ".md")
-            val content = "# ${res.strippedTitle}\n"
-            coroutineScope.launch(Dispatchers.IO) {
-                val saved = storageRepo.saveNote(fn, content)
-                withContext(Dispatchers.Main) {
-                    notes = saved
-                }
-            }
-            smartInput = ""
-            addTaskPriority = null
-            disabledSpans = emptySet()
-            dismissedInferredTags = emptySet()
-            if (keepOpen) {
-                sessionAddedCount += 1
-            } else {
-                sessionAddedCount = 0
-                showAddTaskPopup = false
-                focusManager.clearFocus()
-                coroutineScope.launch { pagerState.animateScrollToPage(1) }
-            }
+        val wasNote = res.isNoteCapture
+        viewModel.submitSmartAdd(res, keepOpen)
+        if (keepOpen) {
+            if (!wasNote) runCatching { addInputFocusRequester.requestFocus() }
         } else {
-            var newTask = TodoParser.parseLine(res.formattedTodoLine, tasks.size + 1)
-            if (dismissedInferredTags.isNotEmpty()) {
-                val filteredTokens = newTask.bodyTokens.filterNot { tok ->
-                    when (tok) {
-                        is RawToken.Project -> "+${tok.name}" in dismissedInferredTags || tok.rawText in dismissedInferredTags
-                        is RawToken.ContextTag -> "@${tok.name}" in dismissedInferredTags || tok.rawText in dismissedInferredTags
-                        else -> tok.rawText in dismissedInferredTags
-                    }
-                }
-                newTask = newTask.copy(bodyTokens = filteredTokens, isDirty = true)
-            }
-            if (addTaskPriority != null && newTask.priority == null) {
-                newTask = newTask.copy(priority = addTaskPriority, isDirty = true)
-            }
-            val chosenSpec = if (newTask.reminderSpecs.isNotEmpty()) {
-                newTask.reminderSpecs.first()
-            } else {
-                val fallback = if (newTask.dueTime != null) settings.defaultTimedReminder else settings.defaultDateOnlyReminder
-                if (!res.suppressReminder && (newTask.dueDate != null || res.exactOffsetMillis != null)) {
-                    newTask = TodoParser.withReplacedMultiTag(newTask, "rem", listOf(fallback))
-                }
-                fallback
-            }
-            learnRuleFromSavedTask(newTask, dismissedInferredTags)
-            val updatedList = tasks + newTask
-            persistAndSchedule(
-                updatedList,
-                exactDelayMillisForLastTask = res.exactOffsetMillis,
-                lastTaskRawSpec = chosenSpec,
-                syncLastToCalendar = true
-            )
-            smartInput = ""
-            addTaskPriority = null
-            disabledSpans = emptySet()
-            dismissedInferredTags = emptySet()
-            if (keepOpen) {
-                sessionAddedCount += 1
-                runCatching { addInputFocusRequester.requestFocus() }
-            } else {
-                sessionAddedCount = 0
-                showAddTaskPopup = false
-                focusManager.clearFocus()
-            }
+            focusManager.clearFocus()
+            if (wasNote) coroutineScope.launch { pagerState.animateScrollToPage(1) }
         }
     }
 
@@ -856,7 +456,6 @@ fun MainScreen(
         )
     }
 
-    // Build sectioned Open list (Overdue / Today / Upcoming / Someday) with zero extra tabs
     val taskListEntries: List<TaskListEntry> = remember(filteredTasks, activeFilter, searchQuery, currentNow, palette) {
         if (activeFilter != "open" || searchQuery.isNotBlank() || filteredTasks.isEmpty()) {
             filteredTasks.map { TaskListEntry.TaskRow(it) }
@@ -924,7 +523,6 @@ fun MainScreen(
         counts
     }
 
-    // Daily scoreboard counts (today's completed + open tasks)
     val completedTodayCount = remember(tasks, doneLines, todayDate) {
         val todayPrefix = "x $todayDate"
         val inTodo = tasks.count { it.isCompleted && it.completionDate == todayDate }
@@ -945,71 +543,25 @@ fun MainScreen(
     // FULL-SCREEN 3-OPTION NOTIFICATION OVERLAY
     // =========================================================================
     if (activeAlarmOverlay != null) {
-        val alarm = activeAlarmOverlay!!
         AsciiFullScreenAlarmSurface(
-            taskTitle = alarm.taskTitle,
-            rawSpec = alarm.rawSpec,
+            taskTitle = activeAlarmOverlay.taskTitle,
+            rawSpec = activeAlarmOverlay.rawSpec,
             fontSizeSp = fontScaleSp,
             onSnoozeWithPreset = { presetSpec ->
                 haptics.confirm()
-                AlarmAudioController.stopAll()
-                cancelShadeNotification(alarm.notifId)
-                val targetZdt = ReminderScheduleCalculator.computeSnoozeTarget(ZonedDateTime.now(), presetSpec)
-                val delayMs = (targetZdt.toInstant().toEpochMilli() - System.currentTimeMillis()).coerceAtLeast(1_000L)
-                val matchingTask = tasks.firstOrNull {
-                    it.stableId == alarm.taskId || it.description.equals(alarm.taskTitle, ignoreCase = true)
-                }
-                if (matchingTask != null) {
-                    scheduleExactDelayNotification(matchingTask, delayMs, alarm.rawSpec)
-                } else {
-                    scheduler.scheduleRaw(
-                        reminderId = alarm.reminderId,
-                        taskStableId = alarm.taskId,
-                        rawSpec = alarm.rawSpec,
-                        taskDescription = alarm.taskTitle,
-                        typeCode = "n",
-                        triggerEpochMs = targetZdt.toInstant().toEpochMilli()
-                    )
-                }
-                val fmtTime = targetZdt.format(DateTimeFormatter.ofPattern("HH:mm"))
-                statusBanner = "[zZ Snooze] Until $fmtTime"
-                activeAlarmOverlay = null
+                viewModel.snoozeAlarmOverlay(presetSpec)
             },
             onDismiss = {
                 haptics.tap()
-                AlarmAudioController.stopAll()
-                AlarmBroadcastReceiver.postTrayNotificationOnDismiss(
-                    context = context,
-                    reminderId = alarm.reminderId,
-                    taskId = alarm.taskId,
-                    rawSpec = alarm.rawSpec,
-                    taskTitle = alarm.taskTitle,
-                    notifId = alarm.notifId
-                )
-                activeAlarmOverlay = null
+                viewModel.dismissAlarmOverlayToTray()
             },
             onMarkDone = {
                 haptics.confirm()
-                AlarmAudioController.stopAll()
-                cancelShadeNotification(alarm.notifId)
-                undoSnapshot = tasks
-                val nextList = tasks.map { t ->
-                    if (!t.isCompleted && (t.stableId == alarm.taskId || t.description.equals(alarm.taskTitle, ignoreCase = true))) {
-                        TodoParser.markCompleted(t, LocalDate.now()).first
-                    } else {
-                        t
-                    }
-                }
-                persistAndSchedule(nextList)
-                statusBanner = "[x Done] ${alarm.taskTitle}"
-                activeAlarmOverlay = null
+                viewModel.markAlarmOverlayDone()
             }
         )
         return
     }
-
-    val latestTasks by rememberUpdatedState(tasks)
-    val latestDoneLines by rememberUpdatedState(doneLines)
 
     Box(
         modifier = Modifier
@@ -1019,9 +571,7 @@ fun MainScreen(
             .navigationBarsPadding()
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
-            // =================================================================
-            // DAILY SCOREBOARD MICRO-HEADER (`t█ tick.txt  [3/7 done]  Sat 21 Nov`)
-            // =================================================================
+            // DAILY SCOREBOARD MICRO-HEADER
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1048,9 +598,7 @@ fun MainScreen(
                 )
             }
 
-            // =================================================================
             // SWIPEABLE HORIZONTAL PAGER FOR TABS (Tasks <-> Notes <-> Settings)
-            // =================================================================
             HorizontalPager(
                 state = pagerState,
                 modifier = Modifier
@@ -1076,13 +624,7 @@ fun MainScreen(
                                         .padding(vertical = 2.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Text(
-                                        text = "| ",
-                                        color = palette.border,
-                                        fontSize = 12.sp,
-                                        fontFamily = monoFont
-                                    )
-                                    // Horizontally scrollable at large font sizes so items never crowd/clip
+                                    Text(text = "| ", color = palette.border, fontSize = 12.sp, fontFamily = monoFont)
                                     Row(
                                         modifier = Modifier
                                             .weight(1f)
@@ -1116,7 +658,7 @@ fun MainScreen(
                                                     .then(if (active) Modifier.background(palette.project) else Modifier)
                                                     .clickable {
                                                         haptics.tap()
-                                                        searchQuery = ""
+                                                        viewModel.setSearchQuery("")
                                                         updateFilterWithHistory(fKey)
                                                     }
                                                     .padding(vertical = 4.dp, horizontal = 3.dp)
@@ -1153,18 +695,12 @@ fun MainScreen(
                                                 .then(if (searchActive) Modifier.background(palette.reminder) else Modifier)
                                                 .clickable {
                                                     haptics.tap()
-                                                    showSearchBar = !showSearchBar
-                                                    if (!showSearchBar) searchQuery = ""
+                                                    viewModel.setShowSearchBar(!showSearchBar)
                                                 }
                                                 .padding(vertical = 4.dp, horizontal = 3.dp)
                                         )
                                     }
-                                    Text(
-                                        text = " |",
-                                        color = palette.border,
-                                        fontSize = 12.sp,
-                                        fontFamily = monoFont
-                                    )
+                                    Text(text = " |", color = palette.border, fontSize = 12.sp, fontFamily = monoFont)
                                 }
 
                                 if (showSearchBar) {
@@ -1199,7 +735,7 @@ fun MainScreen(
                                             }
                                             BasicTextField(
                                                 value = searchQuery,
-                                                onValueChange = { searchQuery = it },
+                                                onValueChange = { viewModel.setSearchQuery(it) },
                                                 singleLine = true,
                                                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                                                 keyboardActions = KeyboardActions(onSearch = { focusManager.clearFocus() }),
@@ -1223,18 +759,12 @@ fun MainScreen(
                                             modifier = Modifier
                                                 .clickable {
                                                     haptics.tap()
-                                                    searchQuery = ""
-                                                    showSearchBar = false
+                                                    viewModel.setShowSearchBar(false)
                                                     focusManager.clearFocus()
                                                 }
                                                 .padding(horizontal = 6.dp, vertical = 4.dp)
                                         )
-                                        Text(
-                                            text = " |",
-                                            color = palette.border,
-                                            fontSize = 12.sp,
-                                            fontFamily = monoFont
-                                        )
+                                        Text(text = " |", color = palette.border, fontSize = 12.sp, fontFamily = monoFont)
                                     }
                                     if (matchedNoteHits.isNotEmpty()) {
                                         AsciiBoxOptionRow(
@@ -1243,11 +773,11 @@ fun MainScreen(
                                             selectedValue = "",
                                             onSelect = { noteFile ->
                                                 val targetNote = notes.firstOrNull { it.filename == noteFile }
-                                                showSearchBar = false
-                                                searchQuery = ""
+                                                viewModel.setShowSearchBar(false)
                                                 coroutineScope.launch { pagerState.animateScrollToPage(1) }
                                                 if (targetNote != null) {
-                                                    openNoteInPopup(targetNote, startInEditMode = false)
+                                                    haptics.tap()
+                                                    viewModel.openNoteInPopup(targetNote, startInEditMode = false)
                                                 }
                                             },
                                             activeColor = palette.project,
@@ -1267,19 +797,7 @@ fun MainScreen(
                                         boldRight = true,
                                         onClick = {
                                             haptics.confirm()
-                                            undoSnapshot = tasks
-                                            coroutineScope.launch(Dispatchers.IO) {
-                                                val (remaining, newDone, count) = storageRepo.archiveCompletedTasks(tasks, doneLines)
-                                                scheduler.syncTaskSchedules(remaining, ZonedDateTime.now())
-                                                TickAsciiWidgetProvider.refreshAllWidgets(context)
-                                                val bCount = storageRepo.getTodoBackupCount()
-                                                withContext(Dispatchers.Main) {
-                                                    tasks = remaining
-                                                    doneLines = newDone
-                                                    backupCount = bCount
-                                                    statusBanner = "[x Archive] Moved $count task(s) to done.txt"
-                                                }
-                                            }
+                                            viewModel.archiveAllCompletedTasks()
                                         }
                                     )
                                 }
@@ -1357,8 +875,7 @@ fun MainScreen(
                                                     boldRight = true,
                                                     onClick = {
                                                         haptics.tap()
-                                                        sessionAddedCount = 0
-                                                        showAddTaskPopup = true
+                                                        viewModel.openAddTaskPopup()
                                                     }
                                                 )
                                                 AsciiHorizontalBorder()
@@ -1378,43 +895,20 @@ fun MainScreen(
                                                     val rowKey = entry.listKey
                                                     val dismissState = rememberSwipeToDismissBoxState(
                                                         confirmValueChange = { targetValue ->
-                                                            val currentTasks = latestTasks
                                                             when (targetValue) {
                                                                 SwipeToDismissBoxValue.StartToEnd -> {
                                                                     haptics.confirm()
-                                                                    undoSnapshot = currentTasks
-                                                                    val updated = if (task.isCompleted) {
-                                                                        TodoParser.markIncomplete(task) to null
-                                                                    } else {
-                                                                        TodoParser.markCompleted(task, LocalDate.now())
-                                                                    }
-                                                                    val nextList = currentTasks.map {
-                                                                        if (it.lineNumber == task.lineNumber) updated.first else it
-                                                                    } + listOfNotNull(
-                                                                        updated.second?.copy(lineNumber = currentTasks.size + 1)
-                                                                    )
-                                                                    persistAndSchedule(nextList)
-                                                                    statusBanner = if (task.isCompleted) "[< Reopen] ${task.description}" else "[x Done] ${task.description}"
+                                                                    viewModel.completeOrReopenTask(task)
                                                                     false
                                                                 }
                                                                 SwipeToDismissBoxValue.EndToStart -> {
-                                                                    // Safer swipe-left: bump +1d tomorrow for open tasks, archive for done tasks
                                                                     if (!task.isCompleted) {
                                                                         haptics.confirm()
-                                                                        bumpTaskDueDateByOneDay(task, currentTasks)
+                                                                        viewModel.bumpTaskDueDateByOneDay(task)
                                                                         false
                                                                     } else {
                                                                         haptics.confirm()
-                                                                        undoSnapshot = currentTasks
-                                                                        val remaining = currentTasks.filterNot { it.lineNumber == task.lineNumber }
-                                                                        val serialized = TodoParser.serializeLine(task).trim()
-                                                                        val newDone = (latestDoneLines + serialized).distinct()
-                                                                        coroutineScope.launch(Dispatchers.IO) {
-                                                                            storageRepo.saveDoneLines(newDone)
-                                                                        }
-                                                                        doneLines = newDone
-                                                                        persistAndSchedule(remaining)
-                                                                        statusBanner = "[x Archive] ${task.description}"
+                                                                        viewModel.archiveSingleCompletedTask(task)
                                                                         true
                                                                     }
                                                                 }
@@ -1470,8 +964,7 @@ fun MainScreen(
                                                                 onToggleDone = { toggleTaskCompletionWithFlash(task) },
                                                                 onTapTask = {
                                                                     expandedTriageKey = null
-                                                                    editingTask = task
-                                                                    editingTaskDraft = TodoParser.serializeLine(task)
+                                                                    viewModel.openEditTask(task)
                                                                 },
                                                                 onLongPressTask = {
                                                                     expandedTriageKey = if (expandedTriageKey == rowKey) null else rowKey
@@ -1479,34 +972,28 @@ fun MainScreen(
                                                                 onQuickBumpTomorrow = {
                                                                     expandedTriageKey = null
                                                                     haptics.confirm()
-                                                                    bumpTaskDueDateByOneDay(task, tasks)
+                                                                    viewModel.bumpTaskDueDateByOneDay(task)
                                                                 },
                                                                 onQuickSetPriority = { newPri ->
                                                                     expandedTriageKey = null
                                                                     haptics.confirm()
-                                                                    undoSnapshot = tasks
-                                                                    val updated = task.copy(priority = newPri, isDirty = true)
-                                                                    persistAndSchedule(
-                                                                        tasks.map { if (it.lineNumber == task.lineNumber) updated else it }
-                                                                    )
-                                                                    statusBanner = if (newPri != null) "[($newPri)] ${task.description}" else "[Pri cleared] ${task.description}"
+                                                                    viewModel.setTaskPriority(task, newPri)
                                                                 },
                                                                 onQuickCopy = {
                                                                     expandedTriageKey = null
                                                                     haptics.confirm()
                                                                     clipboardManager.setText(AnnotatedString(TodoParser.serializeLine(task)))
-                                                                    statusBanner = "[Copy] Copied todo.txt line"
+                                                                    viewModel.showStatus("[Copy] Copied todo.txt line")
                                                                 },
                                                                 onQuickDelete = {
                                                                     expandedTriageKey = null
                                                                     haptics.reject()
-                                                                    undoSnapshot = tasks
-                                                                    persistAndSchedule(tasks.filterNot { it.lineNumber == task.lineNumber })
-                                                                    statusBanner = "[X Delete] ${task.description}"
+                                                                    viewModel.deleteTask(task)
                                                                 },
                                                                 onOpenLinkedNote = { noteRef ->
                                                                     expandedTriageKey = null
-                                                                    openLinkedNoteByName(noteRef)
+                                                                    haptics.tap()
+                                                                    viewModel.openLinkedNoteByName(noteRef)
                                                                 }
                                                             )
                                                         }
@@ -1518,7 +1005,6 @@ fun MainScreen(
                                 }
                             }
 
-                            // Non-displacing Floating Undo/Status Toast at Bottom-Start
                             if (statusBanner != null) {
                                 Column(
                                     modifier = Modifier
@@ -1528,8 +1014,8 @@ fun MainScreen(
                                 ) {
                                     AsciiHorizontalBorder()
                                     AsciiBoxLeftRightRow(
-                                        left = statusBanner ?: "",
-                                        right = if (undoSnapshot != null || undoDeletedNote != null) "[< Undo]" else "[X]",
+                                        left = statusBanner,
+                                        right = if (undoSnapshot != null) "[< Undo]" else "[X]",
                                         leftColor = palette.reminder,
                                         rightColor = palette.project,
                                         fontSizeSp = (fontScaleSp - 2).coerceAtLeast(11),
@@ -1537,18 +1023,10 @@ fun MainScreen(
                                         onClick = {
                                             haptics.confirm()
                                             if (undoSnapshot != null) {
-                                                persistAndSchedule(undoSnapshot!!)
-                                                undoSnapshot = null
+                                                viewModel.performUndo()
+                                            } else {
+                                                viewModel.clearStatus()
                                             }
-                                            if (undoDeletedNote != null) {
-                                                val (restoredName, restoredBody) = undoDeletedNote!!
-                                                undoDeletedNote = null
-                                                coroutineScope.launch(Dispatchers.IO) {
-                                                    val saved = storageRepo.saveNote(restoredName, restoredBody)
-                                                    withContext(Dispatchers.Main) { notes = saved }
-                                                }
-                                            }
-                                            statusBanner = null
                                         }
                                     )
                                     AsciiHorizontalBorder()
@@ -1556,10 +1034,7 @@ fun MainScreen(
                             }
 
                             AsciiFloatingAddButton(
-                                onClick = {
-                                    sessionAddedCount = 0
-                                    showAddTaskPopup = true
-                                },
+                                onClick = { viewModel.openAddTaskPopup() },
                                 modifier = Modifier
                                     .align(Alignment.BottomEnd)
                                     .padding(end = 12.dp, bottom = 6.dp)
@@ -1582,12 +1057,7 @@ fun MainScreen(
                                         .padding(vertical = 2.dp),
                                     verticalAlignment = Alignment.CenterVertically
                                 ) {
-                                    Text(
-                                        text = "| ",
-                                        color = palette.border,
-                                        fontSize = 12.sp,
-                                        fontFamily = monoFont
-                                    )
+                                    Text(text = "| ", color = palette.border, fontSize = 12.sp, fontFamily = monoFont)
                                     Row(
                                         modifier = Modifier.weight(1f),
                                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -1610,7 +1080,7 @@ fun MainScreen(
                                                 .then(if (notesTwoColumnMode) Modifier.background(palette.project) else Modifier)
                                                 .clickable {
                                                     haptics.tap()
-                                                    notesTwoColumnMode = true
+                                                    viewModel.setNotesTwoColumnMode(true)
                                                 }
                                                 .padding(vertical = 4.dp, horizontal = 3.dp)
                                         )
@@ -1624,7 +1094,7 @@ fun MainScreen(
                                                 .then(if (!notesTwoColumnMode) Modifier.background(palette.project) else Modifier)
                                                 .clickable {
                                                     haptics.tap()
-                                                    notesTwoColumnMode = false
+                                                    viewModel.setNotesTwoColumnMode(false)
                                                 }
                                                 .padding(vertical = 4.dp, horizontal = 3.dp)
                                         )
@@ -1639,18 +1109,12 @@ fun MainScreen(
                                                 .then(if (noteSearchActive) Modifier.background(palette.reminder) else Modifier)
                                                 .clickable {
                                                     haptics.tap()
-                                                    showSearchBar = !showSearchBar
-                                                    if (!showSearchBar) searchQuery = ""
+                                                    viewModel.setShowSearchBar(!showSearchBar)
                                                 }
                                                 .padding(vertical = 4.dp, horizontal = 3.dp)
                                         )
                                     }
-                                    Text(
-                                        text = " |",
-                                        color = palette.border,
-                                        fontSize = 12.sp,
-                                        fontFamily = monoFont
-                                    )
+                                    Text(text = " |", color = palette.border, fontSize = 12.sp, fontFamily = monoFont)
                                 }
 
                                 if (showSearchBar) {
@@ -1685,7 +1149,7 @@ fun MainScreen(
                                             }
                                             BasicTextField(
                                                 value = searchQuery,
-                                                onValueChange = { searchQuery = it },
+                                                onValueChange = { viewModel.setSearchQuery(it) },
                                                 singleLine = true,
                                                 keyboardOptions = KeyboardOptions(imeAction = ImeAction.Search),
                                                 keyboardActions = KeyboardActions(onSearch = { focusManager.clearFocus() }),
@@ -1709,18 +1173,12 @@ fun MainScreen(
                                             modifier = Modifier
                                                 .clickable {
                                                     haptics.tap()
-                                                    searchQuery = ""
-                                                    showSearchBar = false
+                                                    viewModel.setShowSearchBar(false)
                                                     focusManager.clearFocus()
                                                 }
                                                 .padding(horizontal = 6.dp, vertical = 4.dp)
                                         )
-                                        Text(
-                                            text = " |",
-                                            color = palette.border,
-                                            fontSize = 12.sp,
-                                            fontFamily = monoFont
-                                        )
+                                        Text(text = " |", color = palette.border, fontSize = 12.sp, fontFamily = monoFont)
                                     }
                                 }
                                 AsciiHorizontalBorder()
@@ -1750,7 +1208,10 @@ fun MainScreen(
                                             leftColor = palette.fg,
                                             rightColor = palette.reminder,
                                             boldRight = true,
-                                            onClick = { createAndOpenNewMarkdownNote() }
+                                            onClick = {
+                                                haptics.tap()
+                                                viewModel.createAndOpenNewMarkdownNote()
+                                            }
                                         )
                                         AsciiHorizontalBorder()
                                     }
@@ -1775,14 +1236,13 @@ fun MainScreen(
                                                 fontSizeSp = cardFontSize,
                                                 maxHalfScreenVisualLines = 14,
                                                 backlinkCount = noteBacklinkCounts[note.filename.lowercase()] ?: 0,
-                                                onTapCard = { openNoteInPopup(note, startInEditMode = false) },
+                                                onTapCard = {
+                                                    haptics.tap()
+                                                    viewModel.openNoteInPopup(note, startInEditMode = false)
+                                                },
                                                 onToggleChecklistLine = { lineIdx ->
                                                     haptics.toggle()
-                                                    val toggledBody = toggleMarkdownCheckboxAtLine(note.bodyContent, lineIdx)
-                                                    coroutineScope.launch(Dispatchers.IO) {
-                                                        val saved = storageRepo.saveNote(note.filename, toggledBody)
-                                                        withContext(Dispatchers.Main) { notes = saved }
-                                                    }
+                                                    viewModel.toggleNoteCardCheckbox(note, lineIdx)
                                                 }
                                             )
                                         }
@@ -1799,23 +1259,19 @@ fun MainScreen(
                                 ) {
                                     AsciiHorizontalBorder()
                                     AsciiBoxLeftRightRow(
-                                        left = statusBanner ?: "",
-                                        right = if (undoDeletedNote != null) "[< Undo]" else "[X]",
+                                        left = statusBanner,
+                                        right = if (undoSnapshot != null) "[< Undo]" else "[X]",
                                         leftColor = palette.reminder,
                                         rightColor = palette.project,
                                         fontSizeSp = (fontScaleSp - 2).coerceAtLeast(11),
                                         boldRight = true,
                                         onClick = {
                                             haptics.confirm()
-                                            if (undoDeletedNote != null) {
-                                                val (restoredName, restoredBody) = undoDeletedNote!!
-                                                undoDeletedNote = null
-                                                coroutineScope.launch(Dispatchers.IO) {
-                                                    val saved = storageRepo.saveNote(restoredName, restoredBody)
-                                                    withContext(Dispatchers.Main) { notes = saved }
-                                                }
+                                            if (undoSnapshot != null) {
+                                                viewModel.performUndo()
+                                            } else {
+                                                viewModel.clearStatus()
                                             }
-                                            statusBanner = null
                                         }
                                     )
                                     AsciiHorizontalBorder()
@@ -1823,7 +1279,10 @@ fun MainScreen(
                             }
 
                             AsciiFloatingAddButton(
-                                onClick = { createAndOpenNewMarkdownNote() },
+                                onClick = {
+                                    haptics.tap()
+                                    viewModel.createAndOpenNewMarkdownNote()
+                                },
                                 modifier = Modifier
                                     .align(Alignment.BottomEnd)
                                     .padding(end = 12.dp, bottom = 6.dp)
@@ -1834,22 +1293,17 @@ fun MainScreen(
                     else -> {
                         // TAB 2: SETTINGS
                         SettingsScreen(
-                            baseDir = storageRepo.baseDir,
-                            storageFolderPath = settings.customSafUri ?: storageRepo.baseDir.absolutePath,
+                            baseDir = viewModel.storageRepo.baseDir,
+                            storageFolderPath = settings.customSafUri ?: viewModel.storageRepo.baseDir.absolutePath,
                             settings = settings,
+                            permissionDiagnostics = uiState.permissionDiagnostics,
                             backupCount = backupCount,
                             completedCount = tasks.count { !it.isBlankOrComment && it.isCompleted },
-                            onUpdateSettings = onUpdateSettings,
+                            onUpdateSettings = { viewModel.updateSettings(it) },
                             onSyncAllToGoogleCalendar = {
-                                if (gcalManager.hasCalendarPermissions()) {
-                                    coroutineScope.launch(Dispatchers.IO) {
-                                        val (syncedList, count) = gcalManager.syncAllDueTasks(tasks)
-                                        withContext(Dispatchers.Main) {
-                                            haptics.confirm()
-                                            persistAndSchedule(syncedList)
-                                            statusBanner = "[# GCal] Synced $count task(s)"
-                                        }
-                                    }
+                                if (viewModel.gcalManager.hasCalendarPermissions()) {
+                                    haptics.confirm()
+                                    viewModel.syncAllToGoogleCalendar()
                                 } else {
                                     calendarPermissionLauncher.launch(
                                         arrayOf(
@@ -1860,10 +1314,10 @@ fun MainScreen(
                                 }
                             },
                             onPickFolderWithSaf = { folderPickerLauncher.launch(null) },
-                            onReloadFromFolder = { reloadAllFromSafOrDisk(switchToTasksTab = false) },
+                            onReloadFromFolder = { viewModel.reloadAllFromSafOrDisk() },
                             onOpenSavedFileLocation = {
                                 coroutineScope.launch(Dispatchers.IO) {
-                                    val text = runCatching { storageRepo.todoFile.readText() }.getOrDefault("")
+                                    val text = runCatching { viewModel.storageRepo.todoFile.readText() }.getOrDefault("")
                                     withContext(Dispatchers.Main) {
                                         val shareIntent = Intent(Intent.ACTION_SEND).apply {
                                             type = "text/plain"
@@ -1876,60 +1330,22 @@ fun MainScreen(
                                     }
                                 }
                             },
-                            onEditRulesFile = {
-                                rawEditorDraft = rulesText
-                                rawEditorKind = "rules"
-                            },
-                            onEditRawTodoFile = {
-                                rawEditorDraft = TodoParser.serializeFile(tasks)
-                                rawEditorKind = "todo"
-                            },
+                            onEditRulesFile = { viewModel.openRawEditor("rules") },
+                            onEditRawTodoFile = { viewModel.openRawEditor("todo") },
                             onArchiveCompletedTasks = {
-                                val completed = tasks.filter { it.isCompleted }
-                                if (completed.isNotEmpty()) {
-                                    haptics.confirm()
-                                    undoSnapshot = tasks
-                                    coroutineScope.launch(Dispatchers.IO) {
-                                        val (remaining, newDone, count) = storageRepo.archiveCompletedTasks(tasks, doneLines)
-                                        scheduler.syncTaskSchedules(remaining, ZonedDateTime.now())
-                                        TickAsciiWidgetProvider.refreshAllWidgets(context)
-                                        val bCount = storageRepo.getTodoBackupCount()
-                                        withContext(Dispatchers.Main) {
-                                            tasks = remaining
-                                            doneLines = newDone
-                                            backupCount = bCount
-                                            statusBanner = "[x Archive] Moved $count task(s) to done.txt"
-                                        }
-                                    }
-                                }
+                                haptics.confirm()
+                                viewModel.archiveAllCompletedTasks()
                             },
                             onRestoreLatestBackup = {
-                                coroutineScope.launch(Dispatchers.IO) {
-                                    val restored = storageRepo.restoreLatestTodoBackup()
-                                    val bCount = storageRepo.getTodoBackupCount()
-                                    if (restored != null) {
-                                        scheduler.syncTaskSchedules(restored, ZonedDateTime.now(), forceAll = true)
-                                        TickAsciiWidgetProvider.refreshAllWidgets(context)
-                                        withContext(Dispatchers.Main) {
-                                            haptics.confirm()
-                                            tasks = restored
-                                            backupCount = bCount
-                                            statusBanner = "[< Backup] Restored ${restored.size} task(s)"
-                                        }
-                                    } else {
-                                        withContext(Dispatchers.Main) {
-                                            haptics.reject()
-                                            backupCount = bCount
-                                            statusBanner = "[< Backup] No backup snapshots available"
-                                        }
-                                    }
+                                viewModel.restoreLatestBackup { ok ->
+                                    if (ok) haptics.confirm() else haptics.reject()
                                 }
                             },
                             onFireImmediateNotification = {
                                 haptics.confirm()
-                                triggerFullNotification(
-                                    taskTitle = "(A) review architecture notes +work @desk rem:0m/n",
-                                    rawSpec = "0m/n",
+                                viewModel.triggerFullNotification(
+                                    taskTitle = "(A) review architecture notes +work @desk rem:${settings.defaultTimedReminder}",
+                                    rawSpec = settings.defaultTimedReminder,
                                     taskId = "test_notif"
                                 )
                             }
@@ -1938,9 +1354,7 @@ fun MainScreen(
                 }
             }
 
-            // =================================================================
             // BOTTOM NAVIGATION TABS BOX (` Tasks (N) | Notes (M) | Settings `)
-            // =================================================================
             Column(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1954,12 +1368,7 @@ fun MainScreen(
                         .padding(vertical = 2.dp),
                     verticalAlignment = Alignment.CenterVertically
                 ) {
-                    Text(
-                        text = "| ",
-                        color = palette.border,
-                        fontSize = 12.sp,
-                        fontFamily = monoFont
-                    )
+                    Text(text = "| ", color = palette.border, fontSize = 12.sp, fontFamily = monoFont)
                     Row(
                         modifier = Modifier.weight(1f),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -1981,10 +1390,7 @@ fun MainScreen(
                                     .then(if (selected) Modifier.background(palette.project) else Modifier)
                                     .clickable {
                                         haptics.tap()
-                                        statusBanner = null
-                                        editingTask = null
-                                        showAddTaskPopup = false
-                                        activeNotePopupFilename = null
+                                        viewModel.closeModalsForTabSwitch()
                                         showTagsPopup = false
                                         expandedTriageKey = null
                                         coroutineScope.launch { pagerState.animateScrollToPage(tabIdx) }
@@ -1993,12 +1399,7 @@ fun MainScreen(
                             )
                         }
                     }
-                    Text(
-                        text = " |",
-                        color = palette.border,
-                        fontSize = 12.sp,
-                        fontFamily = monoFont
-                    )
+                    Text(text = " |", color = palette.border, fontSize = 12.sp, fontFamily = monoFont)
                 }
                 AsciiHorizontalBorder()
             }
@@ -2007,8 +1408,8 @@ fun MainScreen(
         // =====================================================================
         // MODAL OVERLAYS
         // =====================================================================
-        if (rawEditorKind != null) {
-            val isRules = rawEditorKind == "rules"
+        if (uiState.rawEditorKind != null) {
+            val isRules = uiState.rawEditorKind == "rules"
             RawTextEditorDialog(
                 titleBadge = if (isRules) "~ tick.rules.txt" else "# RAW todo.txt",
                 subtitleHint = if (isRules) {
@@ -2016,89 +1417,64 @@ fun MainScreen(
                 } else {
                     "Direct plain-text todo.txt editor -- one task per line."
                 },
-                draftText = rawEditorDraft,
+                draftText = uiState.rawEditorDraft,
                 fontSizeSp = fontScaleSp,
-                onDraftChange = { rawEditorDraft = it },
+                onDraftChange = { viewModel.updateRawEditorDraft(it) },
                 onSave = {
                     haptics.confirm()
-                    if (isRules) {
-                        val updatedRules = rawEditorDraft
-                        rulesText = updatedRules
-                        rawEditorKind = null
-                        statusBanner = "[~ Rules] Saved tick.rules.txt"
-                        coroutineScope.launch(Dispatchers.IO) {
-                            storageRepo.saveRulesText(updatedRules)
-                        }
-                    } else {
-                        val reparsed = TodoParser.parseFile(rawEditorDraft)
-                        undoSnapshot = tasks
-                        rawEditorKind = null
-                        persistAndSchedule(reparsed)
-                        statusBanner = "[# Raw] Saved ${reparsed.count { !it.isBlankOrComment }} task(s)"
-                    }
+                    viewModel.saveRawEditor()
                 },
                 onDismiss = {
                     haptics.tap()
-                    rawEditorKind = null
+                    viewModel.closeRawEditor()
                 }
             )
         }
 
-        if (activeNotePopupFilename != null) {
-            val isNewNoteDraft = activeNotePopupFilename == NEW_NOTE_SENTINEL
-            val currentNote = notes.firstOrNull { it.filename == activeNotePopupFilename }
-            val backlinkedTasks = remember(activeNotePopupFilename, tasks) {
+        if (uiState.activeNotePopupFilename != null) {
+            val activeNoteName = uiState.activeNotePopupFilename!!
+            val isNewNoteDraft = activeNoteName == NEW_NOTE_SENTINEL
+            val currentNote = notes.firstOrNull { it.filename == activeNoteName }
+            val backlinkedTasks = remember(activeNoteName, tasks) {
                 if (isNewNoteDraft) emptyList()
                 else tasks.filter { task ->
                     task.linkedNotes.any { ref ->
-                        ref.equals(activeNotePopupFilename, ignoreCase = true) ||
+                        ref.equals(activeNoteName, ignoreCase = true) ||
                             NotesRepository.toHumanReadableFilename(ref, ".md")
-                                .equals(activeNotePopupFilename, ignoreCase = true)
+                                .equals(activeNoteName, ignoreCase = true)
                     }
                 }
             }
             NoteEditorDialog(
                 isNewNoteDraft = isNewNoteDraft,
                 currentNote = currentNote,
-                noteEditMode = noteEditMode,
-                noteDraftName = noteDraftName,
-                noteDraftText = noteDraftText,
+                noteEditMode = uiState.noteEditMode,
+                noteDraftName = uiState.noteDraftName,
+                noteDraftText = uiState.noteDraftText,
                 backlinkedTasks = backlinkedTasks,
                 fontSizeSp = fontScaleSp,
-                onNoteDraftNameChange = { noteDraftName = it },
-                onNoteDraftTextChange = { noteDraftText = it },
-                onSetEditMode = { noteEditMode = it },
+                onNoteDraftNameChange = { viewModel.updateNoteDraftName(it) },
+                onNoteDraftTextChange = { viewModel.updateNoteDraftText(it) },
+                onSetEditMode = { viewModel.setNoteEditMode(it) },
                 onTogglePreviewCheckbox = { idx ->
                     haptics.toggle()
-                    val toggled = toggleMarkdownCheckboxAtLine(noteDraftText, idx)
-                    noteDraftText = toggled
-                    val origin = activeNotePopupFilename
-                    if (origin != null && origin != NEW_NOTE_SENTINEL) {
-                        coroutineScope.launch(Dispatchers.IO) {
-                            val saved = storageRepo.saveNote(origin, toggled)
-                            withContext(Dispatchers.Main) { notes = saved }
-                        }
-                    }
+                    viewModel.togglePreviewNoteCheckbox(idx)
                 },
                 onTapBacklinkedTask = { linked ->
-                    commitNoteDraftAndClose(closePopup = true)
-                    editingTask = linked
-                    editingTaskDraft = TodoParser.serializeLine(linked)
+                    viewModel.commitNoteDraftAndClose(closePopup = true)
+                    viewModel.openEditTask(linked)
                 },
-                onCommitAndKeepOpen = { commitNoteDraftAndClose(closePopup = false) },
-                onCommitAndClose = { commitNoteDraftAndClose(closePopup = true) },
+                onCommitAndKeepOpen = {
+                    haptics.confirm()
+                    viewModel.commitNoteDraftAndClose(closePopup = false)
+                },
+                onCommitAndClose = {
+                    haptics.confirm()
+                    viewModel.commitNoteDraftAndClose(closePopup = true)
+                },
                 onDeleteNote = {
                     haptics.reject()
-                    val targetToDelete = activeNotePopupFilename ?: noteDraftName
-                    val backupBody = currentNote?.bodyContent ?: noteDraftText
-                    undoDeletedNote = targetToDelete to backupBody
-                    noteEditMode = false
-                    activeNotePopupFilename = null
-                    statusBanner = "[X Delete] $targetToDelete"
-                    coroutineScope.launch(Dispatchers.IO) {
-                        val updated = storageRepo.deleteNote(targetToDelete)
-                        withContext(Dispatchers.Main) { notes = updated }
-                    }
+                    viewModel.deleteActiveNote()
                 }
             )
         }
@@ -2114,95 +1490,68 @@ fun MainScreen(
             )
         }
 
-        if (editingTask != null) {
-            val target = editingTask!!
+        if (uiState.editingTask != null) {
+            val target = uiState.editingTask!!
             EditTaskDialog(
                 target = target,
-                editingTaskDraft = editingTaskDraft,
+                editingTaskDraft = uiState.editingTaskDraft,
                 showDueDateWheel = showEditDueDateWheel,
                 quickTagChips = quickTagChips,
                 defaultTimedReminder = settings.defaultTimedReminder,
                 currentNow = currentNow,
                 fontSizeSp = fontScaleSp,
-                onDraftChange = { editingTaskDraft = it },
+                onDraftChange = { viewModel.updateEditingTaskDraft(it) },
                 onSetShowDueDateWheel = { showEditDueDateWheel = it },
                 onSyncGcal = { parsed ->
-                    if (gcalManager.hasCalendarPermissions()) {
-                        coroutineScope.launch(Dispatchers.IO) {
-                            val (synced, ok) = gcalManager.syncTaskToGoogleCalendar(parsed)
-                            withContext(Dispatchers.Main) {
-                                if (ok) {
-                                    haptics.confirm()
-                                    persistAndSchedule(
-                                        tasks.map { if (it.lineNumber == target.lineNumber) synced else it }
-                                    )
-                                    editingTask = null
-                                    statusBanner = "[# GCal] Synced"
-                                } else {
-                                    gcalManager.openInGoogleCalendarApp(parsed)
-                                }
-                            }
+                    if (viewModel.gcalManager.hasCalendarPermissions()) {
+                        haptics.confirm()
+                        viewModel.syncSingleTaskToGoogleCalendar(target.lineNumber, parsed) {
+                            viewModel.gcalManager.openInGoogleCalendarApp(parsed)
                         }
                     } else {
-                        gcalManager.openInGoogleCalendarApp(parsed)
+                        viewModel.gcalManager.openInGoogleCalendarApp(parsed)
                     }
                 },
                 onSave = { reParsed ->
                     haptics.confirm()
-                    undoSnapshot = tasks
-                    learnRuleFromSavedTask(reParsed)
-                    persistAndSchedule(
-                        tasks.map { if (it.lineNumber == target.lineNumber) reParsed else it }
-                    )
-                    editingTask = null
+                    viewModel.saveEditedTask(target.lineNumber, reParsed)
                 },
                 onDelete = {
                     haptics.reject()
-                    undoSnapshot = tasks
-                    persistAndSchedule(tasks.filterNot { it.lineNumber == target.lineNumber })
-                    editingTask = null
-                    statusBanner = "[X Delete] Removed task"
+                    viewModel.deleteTask(target)
+                    viewModel.closeEditTask()
                 },
-                onDismiss = { editingTask = null }
+                onDismiss = { viewModel.closeEditTask() }
             )
         }
 
-        if (showAddTaskPopup) {
+        if (uiState.showAddTaskPopup) {
             AddTaskDialog(
-                smartInput = smartInput,
+                smartInput = uiState.smartInput,
                 parsePreview = parsePreview,
-                addTaskPriority = addTaskPriority,
-                dismissedInferredTags = dismissedInferredTags,
+                addTaskPriority = uiState.addTaskPriority,
+                dismissedInferredTags = uiState.dismissedInferredTags,
                 quickTagChips = quickTagChips,
                 showDueDateWheel = showAddDueDateWheel,
-                sessionAddedCount = sessionAddedCount,
+                sessionAddedCount = uiState.sessionAddedCount,
                 currentNow = currentNow,
                 fontSizeSp = fontScaleSp,
                 inputFocusRequester = addInputFocusRequester,
-                onSmartInputChange = {
-                    smartInput = it
-                    if (it.isBlank()) {
-                        disabledSpans = emptySet()
-                        dismissedInferredTags = emptySet()
-                    }
-                },
+                onSmartInputChange = { viewModel.updateSmartInput(it) },
                 onDismissInferredTag = {
                     haptics.tap()
-                    dismissedInferredTags = dismissedInferredTags + it
+                    viewModel.dismissInferredTag(it)
                 },
                 onDisableSpan = {
                     haptics.tap()
-                    disabledSpans = disabledSpans + it
+                    viewModel.disableSpan(it)
                 },
-                onSelectPriority = { addTaskPriority = it },
+                onSelectPriority = { viewModel.setAddTaskPriority(it) },
                 onSetShowDueDateWheel = { showAddDueDateWheel = it },
                 onLaunchVoiceInput = { launchVoiceCapture() },
-                onSubmitAndContinue = { submitSmartAdd(keepOpen = true) },
-                onSubmit = { submitSmartAdd(keepOpen = false) },
-                onDismiss = {
-                    showAddTaskPopup = false
-                    sessionAddedCount = 0
-                }
+                onSubmitAndContinue = { handleSubmitSmartAdd(keepOpen = true) },
+                onSubmit = { handleSubmitSmartAdd(keepOpen = false) },
+                onDismiss = { viewModel.closeAddTaskPopup() }
             )
         }
     }

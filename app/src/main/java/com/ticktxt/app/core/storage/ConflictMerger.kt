@@ -34,24 +34,21 @@ object ConflictMerger {
             return MergeResult(mergedText = localText, hasConflict = false)
         }
 
-        val baseTasks = TodoParser.parseFile(baseText).associateBy { it.stableId }
-        val localTasks = TodoParser.parseFile(localText)
-        val remoteTasks = TodoParser.parseFile(remoteText)
-
-        val localById = localTasks.associateBy { it.stableId }
-        val remoteById = remoteTasks.associateBy { it.stableId }
+        val baseTasks = indexTasksWithOccurrence(TodoParser.parseFile(baseText))
+        val localTasks = indexTasksWithOccurrence(TodoParser.parseFile(localText))
+        val remoteTasks = indexTasksWithOccurrence(TodoParser.parseFile(remoteText))
 
         val orderedIds = linkedSetOf<String>()
-        remoteTasks.forEach { orderedIds.add(it.stableId) }
-        localTasks.forEach { orderedIds.add(it.stableId) }
+        remoteTasks.keys.forEach { orderedIds.add(it) }
+        localTasks.keys.forEach { orderedIds.add(it) }
 
         val mergedLines = mutableListOf<String>()
         val conflicts = mutableListOf<String>()
 
         for (id in orderedIds) {
             val baseLine = baseTasks[id]?.let { TodoParser.serializeLine(it) }
-            val localLine = localById[id]?.let { TodoParser.serializeLine(it) }
-            val remoteLine = remoteById[id]?.let { TodoParser.serializeLine(it) }
+            val localLine = localTasks[id]?.let { TodoParser.serializeLine(it) }
+            val remoteLine = remoteTasks[id]?.let { TodoParser.serializeLine(it) }
 
             when {
                 localLine == remoteLine -> {
@@ -89,5 +86,27 @@ object ConflictMerger {
             hasConflict = conflicts.isNotEmpty(),
             conflictLines = conflicts
         )
+    }
+
+    /**
+     * Keys each task by `<stableId>#<occurrence>` (and blank lines by `BLANK#<idx>`)
+     * so duplicate tasks and blank lines are preserved instead of overwritten by `associateBy`.
+     */
+    private fun indexTasksWithOccurrence(tasks: List<TodoTask>): LinkedHashMap<String, TodoTask> {
+        val result = LinkedHashMap<String, TodoTask>(tasks.size)
+        val counts = HashMap<String, Int>()
+        var blankIndex = 0
+        for (task in tasks) {
+            val key = if (task.isBlankOrComment) {
+                "BLANK#${blankIndex++}"
+            } else {
+                val baseId = task.stableId
+                val occ = counts[baseId] ?: 0
+                counts[baseId] = occ + 1
+                "$baseId#$occ"
+            }
+            result[key] = task
+        }
+        return result
     }
 }

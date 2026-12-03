@@ -250,4 +250,28 @@ class SmartAddParserTest {
         assertTrue("+health" in allSuggestedTagNames)
         assertTrue("+finance" in allSuggestedTagNames)
     }
+
+    @Test
+    fun `handles quarter-to-12 meridiem flip, bare fractions, and inline ISO due datetime`() {
+        val q12pm = SmartAddParser.parse("lunch meeting quarter to 12pm", morningAnchor, rules)
+        assertEquals(LocalTime.of(11, 45), q12pm.dueTime)
+
+        val q12am = SmartAddParser.parse("submit form quarter to 12am", morningAnchor, rules)
+        assertEquals(LocalTime.of(23, 45), q12am.dueTime)
+
+        val fractionMilk = SmartAddParser.parse("buy 1/2 gallon milk", morningAnchor, rules)
+        assertNull(fractionMilk.dueDate)
+        assertEquals("buy 1/2 gallon milk", fractionMilk.strippedTitle)
+
+        val fractionReport = SmartAddParser.parse("finish 3/4 report", morningAnchor, rules)
+        assertNull(fractionReport.dueDate)
+
+        val isoDue = SmartAddParser.parse("ship build due:2026-12-01T14:30", morningAnchor, rules)
+        assertEquals(LocalDate.of(2026, 12, 1), isoDue.dueDate)
+        assertEquals(LocalTime.of(14, 30), isoDue.dueTime)
+
+        val secs = SmartAddParser.parse("check tea in 30 seconds", morningAnchor, rules)
+        assertEquals(30_000L, secs.exactOffsetMillis)
+        assertEquals(LocalTime.of(10, 0), secs.dueTime)
+    }
 }

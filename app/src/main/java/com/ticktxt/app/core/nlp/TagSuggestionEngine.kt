@@ -1,5 +1,6 @@
 package com.ticktxt.app.core.nlp
 
+import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.abs
 import kotlin.math.min
 
@@ -150,6 +151,13 @@ object TagSuggestionEngine {
         "\\b(?:about|regarding|for|concerning)\\s+(?:the\\s+|a\\s+|an\\s+|my\\s+|our\\s+)?([A-Za-z][A-Za-z0-9_-]{2,24})\\b",
         RegexOption.IGNORE_CASE
     )
+    private val WORD_TOKEN_REGEX = Regex("\\b[A-Za-z][A-Za-z0-9_-]{1,28}\\b")
+    private val PHRASE_REGEX_CACHE = ConcurrentHashMap<String, Regex>()
+
+    private fun phraseRegex(phrase: String): Regex =
+        PHRASE_REGEX_CACHE.computeIfAbsent(phrase.lowercase()) {
+            Regex("\\b${Regex.escape(it)}\\b", RegexOption.IGNORE_CASE)
+        }
 
     private data class CandidateAccumulator(
         var score: Double = 0.0,
@@ -219,7 +227,7 @@ object TagSuggestionEngine {
         // STEP A: Context Phrases (`tick.rules.txt` [contexts]) & Spatial Prepositions
         // =====================================================================
         for ((phrase, ctxName) in rules.phraseToContext.entries.sortedByDescending { it.key.length }) {
-            val rx = Regex("\\b${Regex.escape(phrase)}\\b", RegexOption.IGNORE_CASE)
+            val rx = phraseRegex(phrase)
             rx.findAll(input).forEach { m ->
                 if (isUnprotectedRange(m.range)) {
                     val strip = phrase.contains(" ")
@@ -250,7 +258,7 @@ object TagSuggestionEngine {
 
         // Extract unconsumed tokens & bigrams for multi-layer scoring
         val tokens = mutableListOf<TokenOccurrence>()
-        Regex("\\b[A-Za-z][A-Za-z0-9_-]{1,28}\\b").findAll(input).forEach { m ->
+        WORD_TOKEN_REGEX.findAll(input).forEach { m ->
             if (!consumedMask[m.range.first]) {
                 val w = m.value.lowercase()
                 tokens.add(TokenOccurrence(w, RulesEngine.normalizeStem(w), m.range.first, m.range.last + 1))

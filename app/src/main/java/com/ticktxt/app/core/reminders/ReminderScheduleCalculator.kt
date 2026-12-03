@@ -1,5 +1,6 @@
 package com.ticktxt.app.core.reminders
 
+import com.ticktxt.app.core.notes.NoteFile
 import com.ticktxt.app.core.todotxt.TodoTask
 import java.time.LocalDate
 import java.time.LocalDateTime
@@ -128,6 +129,73 @@ object ReminderScheduleCalculator {
                     )
                 )
             }
+        }
+        return results.sortedBy { it.triggerAt.toInstant().toEpochMilli() }
+    }
+
+    /**
+     * Computes scheduled reminder instances for Markdown notes that carry a line-1
+     * `<!-- tick: rem:... -->` metadata directive.
+     */
+    fun computeSchedulesForNote(
+        note: NoteFile,
+        now: ZonedDateTime,
+        defaultMaxSnoozes: Int = 5,
+        snoozeStore: SnoozeStateStore? = null
+    ): List<ScheduledReminderInstance> {
+        if (note.reminderSpecs.isEmpty()) return emptyList()
+
+        val zone = now.zone
+        val noteStableId = "note:${note.filename}"
+        val results = mutableListOf<ScheduledReminderInstance>()
+
+        for (rawRem in note.reminderSpecs) {
+            val spec = ReminderSpec.parse(rawRem) ?: continue
+            val runtimeState = snoozeStore?.getState(noteStableId, rawRem)
+            if (runtimeState?.acknowledged == true) continue
+
+            val maxSnoozes = spec.maxSnoozes ?: defaultMaxSnoozes
+
+            if (runtimeState?.snoozedUntilEpochMs != null) {
+                val snoozedZdt = java.time.Instant.ofEpochMilli(runtimeState.snoozedUntilEpochMs).atZone(zone)
+                results.add(
+                    ScheduledReminderInstance(
+                        reminderId = "$noteStableId|$rawRem",
+                        taskStableId = noteStableId,
+                        taskDescription = "note: ${note.title}",
+                        spec = spec,
+                        triggerAt = snoozedZdt,
+                        isSnoozed = true,
+                        snoozeCount = runtimeState.snoozeCount,
+                        maxSnoozes = maxSnoozes
+                    )
+                )
+                continue
+            }
+
+            val baseLocalDateTime: LocalDateTime = when (val t = spec.trigger) {
+                is ReminderTrigger.AbsoluteDateTime -> t.dateTime
+                is ReminderTrigger.AbsoluteTimeOnly -> {
+                    val todayCandidate = LocalDateTime.of(now.toLocalDate(), t.time)
+                    val anchorDate = if (todayCandidate.isAfter(now.toLocalDateTime())) now.toLocalDate()
+                    else now.toLocalDate().plusDays(1)
+                    LocalDateTime.of(anchorDate, t.time)
+                }
+                is ReminderTrigger.Relative -> continue // Notes have no due: date for relative triggers
+            }
+
+            results.add(
+                ScheduledReminderInstance(
+                    reminderId = "$noteStableId|$rawRem",
+                    taskStableId = noteStableId,
+                    taskDescription = "note: ${note.title}",
+                    spec = spec,
+                    triggerAt = ZonedDateTime.of(baseLocalDateTime, zone),
+                    isSnoozed = false,
+                    snoozeCount = runtimeState?.snoozeCount ?: 0,
+                    maxSnoozes = maxSnoozes
+                )
+            )
         }
         return results.sortedBy { it.triggerAt.toInstant().toEpochMilli() }
     }

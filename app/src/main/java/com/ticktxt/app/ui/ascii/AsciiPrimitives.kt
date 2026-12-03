@@ -20,6 +20,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.semantics.clearAndSetSemantics
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -48,7 +49,9 @@ fun AsciiHorizontalBorder(
         if (fillChar == '-') DASH_FILL_240 else fillChar.toString().repeat(240)
     }
     Row(
-        modifier = Modifier.fillMaxWidth(),
+        modifier = Modifier
+            .fillMaxWidth()
+            .clearAndSetSemantics {},
         verticalAlignment = Alignment.CenterVertically
     ) {
         Text(
@@ -103,7 +106,8 @@ fun AsciiTitledTopBorder(
             lineHeight = 14.sp,
             fontFamily = FontFamily.Monospace,
             softWrap = false,
-            maxLines = 1
+            maxLines = 1,
+            modifier = Modifier.clearAndSetSemantics {}
         )
         Text(
             text = badgeText,
@@ -122,7 +126,8 @@ fun AsciiTitledTopBorder(
             lineHeight = 14.sp,
             fontFamily = FontFamily.Monospace,
             softWrap = false,
-            maxLines = 1
+            maxLines = 1,
+            modifier = Modifier.clearAndSetSemantics {}
         )
         Text(
             text = DASH_FILL_240,
@@ -133,7 +138,9 @@ fun AsciiTitledTopBorder(
             maxLines = 1,
             softWrap = false,
             overflow = TextOverflow.Clip,
-            modifier = Modifier.weight(1f)
+            modifier = Modifier
+                .weight(1f)
+                .clearAndSetSemantics {}
         )
         if (rightBadgeText != null) {
             Text(
@@ -143,7 +150,8 @@ fun AsciiTitledTopBorder(
                 lineHeight = 14.sp,
                 fontFamily = FontFamily.Monospace,
                 softWrap = false,
-                maxLines = 1
+                maxLines = 1,
+                modifier = Modifier.clearAndSetSemantics {}
             )
             Text(
                 text = rightBadgeText,
@@ -163,7 +171,8 @@ fun AsciiTitledTopBorder(
                 lineHeight = 14.sp,
                 fontFamily = FontFamily.Monospace,
                 softWrap = false,
-                maxLines = 1
+                maxLines = 1,
+                modifier = Modifier.clearAndSetSemantics {}
             )
         } else {
             Text(
@@ -173,7 +182,8 @@ fun AsciiTitledTopBorder(
                 lineHeight = 14.sp,
                 fontFamily = FontFamily.Monospace,
                 softWrap = false,
-                maxLines = 1
+                maxLines = 1,
+                modifier = Modifier.clearAndSetSemantics {}
             )
         }
     }

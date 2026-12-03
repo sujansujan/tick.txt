@@ -13,6 +13,10 @@ import com.ticktxt.app.MainActivity
 import com.ticktxt.app.R
 import com.ticktxt.app.core.storage.TickStorageRepository
 import com.ticktxt.app.ui.theme.ThemeMode
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.launch
 import java.time.LocalDate
 import java.time.LocalTime
 import java.time.format.DateTimeFormatter
@@ -21,20 +25,38 @@ import java.util.Locale
 /**
  * Lightweight, zero-dependency pure-ASCII home-screen widget styled in the user's
  * active Dracula / AMOLED / Alucard palette, with 1-tap `[+ Add Task]` capture.
+ * Performs disk & SAF reads off the main thread via `goAsync()` + `Dispatchers.IO`.
  */
 class TickAsciiWidgetProvider : AppWidgetProvider() {
 
     override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
-        for (widgetId in appWidgetIds) {
-            updateSingleWidget(context, appWidgetManager, widgetId)
+        val appContext = context.applicationContext
+        val pendingResult = goAsync()
+        CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+            try {
+                for (widgetId in appWidgetIds) {
+                    updateSingleWidget(appContext, appWidgetManager, widgetId)
+                }
+            } finally {
+                runCatching { pendingResult.finish() }
+            }
         }
     }
 
     override fun onReceive(context: Context, intent: Intent) {
-        super.onReceive(context, intent)
         if (intent.action == ACTION_REFRESH_WIDGET) {
-            refreshAllWidgets(context)
+            val appContext = context.applicationContext
+            val pendingResult = goAsync()
+            CoroutineScope(SupervisorJob() + Dispatchers.IO).launch {
+                try {
+                    refreshAllWidgets(appContext)
+                } finally {
+                    runCatching { pendingResult.finish() }
+                }
+            }
+            return
         }
+        super.onReceive(context, intent)
     }
 
     private data class WidgetColors(

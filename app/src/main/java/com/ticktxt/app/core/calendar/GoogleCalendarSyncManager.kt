@@ -87,20 +87,36 @@ class GoogleCalendarSyncManager(private val context: Context) {
     /**
      * Inserts or updates a task in the user's Google Calendar and returns the updated `TodoTask`
      * with `gcal:<eventId>` attached.
+     * - Date-only tasks (`dueTime == null`) are synced as proper All-Day events in UTC.
+     * - Only adds a calendar alert when the task has no `rem:` tags of its own to avoid duplicate ringing.
      */
-    fun syncTaskToGoogleCalendar(task: TodoTask): Pair<TodoTask, Boolean> {
+    fun syncTaskToGoogleCalendar(
+        task: TodoTask,
+        preResolvedCalendar: CalendarAccountInfo? = null
+    ): Pair<TodoTask, Boolean> {
         val dueDate = task.dueDate ?: return task to false
         if (!hasCalendarPermissions()) return task to false
 
-        val calInfo = findPrimaryGoogleCalendar() ?: return task to false
-        val dueTime = task.dueTime ?: LocalTime.of(9, 0)
-        val zone = ZoneId.systemDefault()
-        val startZdt = LocalDateTime.of(dueDate, dueTime).atZone(zone)
-        val durationMins = task.getTagValue("dur")?.removeSuffix("m")?.toLongOrNull() ?: 30L
-        val endZdt = startZdt.plusMinutes(durationMins)
+        val calInfo = preResolvedCalendar ?: findPrimaryGoogleCalendar() ?: return task to false
+        val dueTime = task.dueTime
+        val isAllDay = (dueTime == null)
 
-        val startMillis = startZdt.toInstant().toEpochMilli()
-        val endMillis = endZdt.toInstant().toEpochMilli()
+        val startMillis: Long
+        val endMillis: Long
+        val eventTimeZone: String
+        if (isAllDay) {
+            val utc = ZoneId.of("UTC")
+            startMillis = dueDate.atStartOfDay(utc).toInstant().toEpochMilli()
+            endMillis = dueDate.plusDays(1).atStartOfDay(utc).toInstant().toEpochMilli()
+            eventTimeZone = "UTC"
+        } else {
+            val zone = ZoneId.systemDefault()
+            val startZdt = LocalDateTime.of(dueDate, dueTime).atZone(zone)
+            val durationMins = task.getTagValue("dur")?.removeSuffix("m")?.toLongOrNull() ?: 30L
+            startMillis = startZdt.toInstant().toEpochMilli()
+            endMillis = startZdt.plusMinutes(durationMins).toInstant().toEpochMilli()
+            eventTimeZone = TimeZone.getDefault().id
+        }
 
         val values = ContentValues().apply {
             put(CalendarContract.Events.CALENDAR_ID, calInfo.id)
@@ -120,9 +136,10 @@ class GoogleCalendarSyncManager(private val context: Context) {
             if (task.contexts.isNotEmpty()) {
                 put(CalendarContract.Events.EVENT_LOCATION, task.contexts.first())
             }
+            put(CalendarContract.Events.ALL_DAY, if (isAllDay) 1 else 0)
             put(CalendarContract.Events.DTSTART, startMillis)
             put(CalendarContract.Events.DTEND, endMillis)
-            put(CalendarContract.Events.EVENT_TIMEZONE, TimeZone.getDefault().id)
+            put(CalendarContract.Events.EVENT_TIMEZONE, eventTimeZone)
         }
 
         val existingEventId = task.getTagValue("gcal")?.toLongOrNull()
@@ -138,13 +155,15 @@ class GoogleCalendarSyncManager(private val context: Context) {
             val insertedUri = context.contentResolver.insert(CalendarContract.Events.CONTENT_URI, values)
             val newId = insertedUri?.lastPathSegment?.toLongOrNull() ?: return task to false
 
-            // Add a 10-minute calendar reminder on the event
-            val remValues = ContentValues().apply {
-                put(CalendarContract.Reminders.EVENT_ID, newId)
-                put(CalendarContract.Reminders.MINUTES, 10)
-                put(CalendarContract.Reminders.METHOD, CalendarContract.Reminders.METHOD_ALERT)
+            // Avoid duplicate notifications when tick.txt is already handling `rem:` tags
+            if (task.reminderSpecs.isEmpty()) {
+                val remValues = ContentValues().apply {
+                    put(CalendarContract.Reminders.EVENT_ID, newId)
+                    put(CalendarContract.Reminders.MINUTES, 10)
+                    put(CalendarContract.Reminders.METHOD, CalendarContract.Reminders.METHOD_ALERT)
+                }
+                runCatching { context.contentResolver.insert(CalendarContract.Reminders.CONTENT_URI, remValues) }
             }
-            runCatching { context.contentResolver.insert(CalendarContract.Reminders.CONTENT_URI, remValues) }
 
             val updatedTask = TodoParser.withUpdatedTag(task, "gcal", newId.toString())
             updatedTask to true
@@ -154,14 +173,30 @@ class GoogleCalendarSyncManager(private val context: Context) {
     }
 
     /**
-     * Syncs all tasks that have a `due:` date to Google Calendar.
+     * Removes a previously synced Google Calendar event when a task is deleted or its due date is cleared.
+     */
+    fun deleteEventForTask(task: TodoTask): Boolean {
+        val existingEventId = task.getTagValue("gcal")?.toLongOrNull() ?: return false
+        if (!hasCalendarPermissions()) return false
+        return runCatching {
+            val deleteUri = ContentUris.withAppendedId(CalendarContract.Events.CONTENT_URI, existingEventId)
+            context.contentResolver.delete(deleteUri, null, null) > 0
+        }.getOrDefault(false)
+    }
+
+    /**
+     * Syncs all open due tasks (plus already-synced completed tasks so they update to `[x]`) to Google Calendar,
+     * querying the target calendar account once instead of per task.
      */
     fun syncAllDueTasks(tasks: List<TodoTask>): Pair<List<TodoTask>, Int> {
         if (!hasCalendarPermissions()) return tasks to 0
+        val calInfo = findPrimaryGoogleCalendar() ?: return tasks to 0
         var syncedCount = 0
         val updatedList = tasks.map { task ->
-            if (!task.isBlankOrComment && task.dueDate != null) {
-                val (syncedTask, ok) = syncTaskToGoogleCalendar(task)
+            val shouldSync = !task.isBlankOrComment && task.dueDate != null &&
+                (!task.isCompleted || task.getTagValue("gcal") != null)
+            if (shouldSync) {
+                val (syncedTask, ok) = syncTaskToGoogleCalendar(task, preResolvedCalendar = calInfo)
                 if (ok) syncedCount++
                 syncedTask
             } else {

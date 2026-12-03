@@ -213,7 +213,8 @@ object TodoParser {
     ): Pair<TodoTask, TodoTask?> {
         if (task.isCompleted) return task to null
         val newTokens = task.bodyTokens.toMutableList()
-        if (task.priority != null && task.getTagValue("pri") == null) {
+        if (task.priority != null) {
+            newTokens.removeAll { it is RawToken.KeyValue && it.key == "pri" }
             newTokens.add(RawToken.KeyValue("pri", task.priority.toString()))
         }
         val completedTask = task.copy(
@@ -230,7 +231,13 @@ object TodoParser {
 
     fun markIncomplete(task: TodoTask): TodoTask {
         if (!task.isCompleted) return task
-        val restoredPriority = task.priority ?: task.getTagValue("pri")?.firstOrNull()
+        val rawPriTag = task.getTagValue("pri")?.trim()
+        val parsedPriFromTag = if (rawPriTag != null && rawPriTag.length == 1 && rawPriTag[0] in 'A'..'Z') {
+            rawPriTag[0]
+        } else {
+            null
+        }
+        val restoredPriority = task.priority ?: parsedPriFromTag
         val cleanedTokens = task.bodyTokens.filterNot { it is RawToken.KeyValue && it.key == "pri" }
         return task.copy(
             isCompleted = false,

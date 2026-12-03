@@ -6,11 +6,13 @@ import androidx.documentfile.provider.DocumentFile
 import com.ticktxt.app.core.nlp.TickRulesConfig
 import com.ticktxt.app.core.notes.NoteFile
 import com.ticktxt.app.core.notes.NotesRepository
+import com.ticktxt.app.core.reminders.ReminderSpec
 import com.ticktxt.app.core.todotxt.TodoParser
 import com.ticktxt.app.core.todotxt.TodoTask
 import com.ticktxt.app.ui.theme.FontMode
 import com.ticktxt.app.ui.theme.ThemeMode
 import java.io.File
+import java.time.LocalDate
 
 data class PersistedSettings(
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
@@ -37,8 +39,6 @@ data class SafFolderLoadResult(
 class TickStorageRepository(private val context: Context) {
 
     private val prefs = context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
-    @Volatile
-    private var lastSyncedTodoText: String? = null
 
     val baseDir: File
         get() = File(context.getExternalFilesDir(null) ?: context.filesDir, "tick").apply { mkdirs() }
@@ -48,16 +48,23 @@ class TickStorageRepository(private val context: Context) {
     val rulesFile: File get() = File(baseDir, "tick.rules.txt")
     val notesDir: File get() = File(baseDir, "notes").apply { mkdirs() }
     val backupsDir: File get() = File(File(baseDir, ".tick"), "backups").apply { mkdirs() }
+    val conflictsDir: File get() = File(File(baseDir, ".tick"), "conflicts").apply { mkdirs() }
     private val notesRepo: NotesRepository get() = NotesRepository(notesDir)
 
-    fun ensureInitialized() {
+    fun ensureInitialized() = synchronized(ioLock) {
         val alreadySeeded = prefs.getBoolean(KEY_INITIAL_SEED_DONE, false)
+        val today = LocalDate.now()
+        val yesterday = today.minusDays(1)
+        val twoDaysAgo = today.minusDays(2)
+        val inTwoDays = today.plusDays(2)
+        val inThreeDays = today.plusDays(3)
+
         if (!todoFile.exists()) {
             val initialTodo = if (!alreadySeeded) {
                 listOf(
-                    "2026-11-02 coffee with mum +family @home due:2026-11-02 duetime:09:00 rem:0m/n",
-                    "(A) 2026-11-02 ship quarterly invoice +work @office due:2026-11-02 duetime:17:00 rem:0m/n",
-                    "2026-11-02 review architecture notes +architecture @desk note:architecture.md"
+                    "$today coffee with mum +family @home due:$today duetime:09:00 rem:0m/n",
+                    "(A) $today ship quarterly invoice +work @office due:$today duetime:17:00 rem:0m/n",
+                    "$today review architecture notes +architecture @desk note:architecture.md"
                 ).joinToString("\n") + "\n"
             } else {
                 ""
@@ -67,7 +74,7 @@ class TickStorageRepository(private val context: Context) {
         if (!doneFile.exists()) {
             AtomicFileWriter.writeAtomically(
                 doneFile,
-                if (!alreadySeeded) "x 2026-11-01 2026-10-30 set up plain text folder on android +ops @phone\n" else ""
+                if (!alreadySeeded) "x $yesterday $twoDaysAgo set up plain text folder on android +ops @phone\n" else ""
             )
         }
         if (!rulesFile.exists()) {
@@ -77,12 +84,12 @@ class TickStorageRepository(private val context: Context) {
             notesRepo.saveNote(
                 "architecture.md",
                 "# tick.txt storage\n\n- **todo.txt** & **done.txt** follow the spec\n- `tick.rules.txt` holds smart-add rules\n- [x] Offline NLP inference\n- [ ] Sync SAF folder",
-                listOf("2026-11-04@09:00/n")
+                listOf("$inTwoDays@09:00/n")
             )
             notesRepo.saveNote(
                 "packing-list.md",
                 "# Packing List\n\n- [x] Passport\n- [ ] USB-C cable\n- [ ] Notebook & pen\n> Ready for departure",
-                listOf("2026-11-05@07:30/n")
+                listOf("$inThreeDays@07:30/n")
             )
         }
         if (!alreadySeeded) {
@@ -130,45 +137,52 @@ class TickStorageRepository(private val context: Context) {
         }.getOrDefault(0)
     }
 
-    fun restoreLatestTodoBackup(): List<TodoTask>? {
-        return runCatching {
+    fun restoreLatestTodoBackup(): List<TodoTask>? = synchronized(ioLock) {
+        runCatching {
             val latestBak = backupsDir.listFiles { f ->
                 f.isFile && f.name.startsWith("todo_") && f.name.endsWith(".bak")
-            }?.maxByOrNull { it.lastModified() } ?: return null
+            }?.maxByOrNull { it.lastModified() } ?: return@synchronized null
 
             val restoredRaw = latestBak.readText(Charsets.UTF_8)
-            latestBak.delete()
+            // Write restored content BEFORE deleting the backup so a write failure never loses data
             AtomicFileWriter.writeAtomically(todoFile, restoredRaw)
             writeToSafFile("todo.txt", "text/plain", restoredRaw)
-            lastSyncedTodoText = restoredRaw
+            runCatching { latestBak.delete() }
+            sharedLastSyncedTodoText = restoredRaw
             TodoParser.parseFile(restoredRaw)
         }.getOrNull()
     }
 
     /**
      * Moves all completed (`x ...`) tasks from `todo.txt` into `done.txt` atomically.
+     * Reloads latest `done.txt` under lock so concurrent external changes aren't lost.
      * Returns `(remainingTasks, updatedDoneLines, archivedCount)`.
      */
-    fun archiveCompletedTasks(currentTasks: List<TodoTask>, currentDoneLines: List<String>): Triple<List<TodoTask>, List<String>, Int> {
+    fun archiveCompletedTasks(currentTasks: List<TodoTask>, currentDoneLines: List<String>): Triple<List<TodoTask>, List<String>, Int> = synchronized(ioLock) {
         val completed = currentTasks.filter { it.isCompleted }
         if (completed.isEmpty()) {
-            return Triple(currentTasks, currentDoneLines, 0)
+            return@synchronized Triple(currentTasks, currentDoneLines, 0)
         }
         val remaining = currentTasks.filterNot { it.isCompleted }
-            .mapIndexed { idx, task -> task.copy(lineNumber = idx + 1) }
+            .mapIndexed { idx, task ->
+                val serialized = TodoParser.serializeLine(task)
+                task.copy(lineNumber = idx + 1, rawLine = serialized, isDirty = false)
+            }
+        val latestDiskDone = loadDoneLines()
+        val baseDone = if (latestDiskDone.isNotEmpty() || currentDoneLines.isEmpty()) latestDiskDone else currentDoneLines
         val newlyArchivedLines = completed.map { TodoParser.serializeLine(it).trim() }.filter { it.isNotEmpty() }
-        val mergedDone = (currentDoneLines + newlyArchivedLines).distinct()
+        val mergedDone = baseDone + newlyArchivedLines
 
         saveDoneLines(mergedDone)
-        saveTasks(remaining)
-        return Triple(remaining, mergedDone, completed.size)
+        val savedRemaining = saveTasks(remaining)
+        Triple(savedRemaining, mergedDone, completed.size)
     }
 
     /**
-     * Called immediately when the user selects a folder via `[/ Folder]` (or taps `[↺ Reload]`).
+     * Called immediately when the user selects a folder via `[/ Folder]` (or taps `[~ Reload]`).
      * Loads `todo.txt`, `done.txt`, `tick.rules.txt`, and Markdown `.md` notes from the SAF folder.
      */
-    fun loadAllFromSafFolder(customUriStr: String? = null): SafFolderLoadResult {
+    fun loadAllFromSafFolder(customUriStr: String? = null): SafFolderLoadResult = synchronized(ioLock) {
         ensureInitialized()
         if (customUriStr != null) {
             prefs.edit().putString(KEY_SAF_URI, customUriStr).commit()
@@ -178,8 +192,8 @@ class TickStorageRepository(private val context: Context) {
 
         if (safDir == null) {
             val localTodoRaw = runCatching { todoFile.readText(Charsets.UTF_8) }.getOrDefault("")
-            lastSyncedTodoText = localTodoRaw
-            return SafFolderLoadResult(
+            sharedLastSyncedTodoText = localTodoRaw
+            return@synchronized SafFolderLoadResult(
                 tasks = TodoParser.parseFile(localTodoRaw),
                 doneLines = runCatching { doneFile.readText(Charsets.UTF_8) }.getOrDefault("").lines().filter { it.isNotBlank() },
                 rulesText = runCatching { rulesFile.readText(Charsets.UTF_8) }.getOrDefault(TickRulesConfig.DEFAULT_RULES_FILE_CONTENT),
@@ -191,20 +205,21 @@ class TickStorageRepository(private val context: Context) {
         val safTodoDoc = findFileIgnoreCase(safDir, "todo.txt") ?: findFileIgnoreCase(safDir, "tasks.txt")
         val safDoneDoc = findFileIgnoreCase(safDir, "done.txt")
         val safRulesDoc = findFileIgnoreCase(safDir, "tick.rules.txt")
+        val safNotesSubdirExists = findSubdirIgnoreCase(safDir, "notes") != null
         val safNotes = readNotesFromSafDir(safDir)
 
-        val hasExistingSaves = (safTodoDoc != null) || (safDoneDoc != null) || (safRulesDoc != null) || safNotes.isNotEmpty()
+        val hasExistingSaves = (safTodoDoc != null) || (safDoneDoc != null) || (safRulesDoc != null) || safNotes.isNotEmpty() || safNotesSubdirExists
 
         val loadedTasks: List<TodoTask> = if (safTodoDoc != null) {
             val rawTodo = readDocumentText(safTodoDoc) ?: ""
             recordRollingBackup(todoFile, rawTodo)
             runCatching { AtomicFileWriter.writeAtomically(todoFile, rawTodo) }
-            lastSyncedTodoText = rawTodo
+            sharedLastSyncedTodoText = rawTodo
             TodoParser.parseFile(rawTodo)
         } else if (!hasExistingSaves) {
             val localRaw = runCatching { todoFile.readText(Charsets.UTF_8) }.getOrDefault("")
             writeToSafFile("todo.txt", "text/plain", localRaw, safDir)
-            lastSyncedTodoText = localRaw
+            sharedLastSyncedTodoText = localRaw
             TodoParser.parseFile(localRaw)
         } else {
             val rawTodo = readFromSafFile("todo.txt", safDir) ?: ""
@@ -213,7 +228,7 @@ class TickStorageRepository(private val context: Context) {
                 runCatching { AtomicFileWriter.writeAtomically(todoFile, rawTodo) }
             }
             val effectiveRaw = rawTodo.ifEmpty { runCatching { todoFile.readText(Charsets.UTF_8) }.getOrDefault("") }
-            lastSyncedTodoText = effectiveRaw
+            sharedLastSyncedTodoText = effectiveRaw
             TodoParser.parseFile(effectiveRaw)
         }
 
@@ -244,15 +259,8 @@ class TickStorageRepository(private val context: Context) {
             localRules
         }
 
-        val loadedNotes: List<NoteFile> = if (safNotes.isNotEmpty()) {
-            notesDir.listFiles()?.forEach { f ->
-                if (f.isFile) runCatching { f.delete() }
-            }
-            for ((fname, content) in safNotes) {
-                val safeName = NotesRepository.toHumanReadableFilename(fname, ".md")
-                val target = File(notesDir, safeName)
-                AtomicFileWriter.writeAtomically(target, content.trimEnd() + "\n")
-            }
+        val loadedNotes: List<NoteFile> = if (safNotes.isNotEmpty() || (hasExistingSaves && safNotesSubdirExists)) {
+            syncSafNotesToLocalDir(safNotes)
             notesRepo.listNotes()
         } else {
             val localNotes = notesRepo.listNotes()
@@ -264,7 +272,7 @@ class TickStorageRepository(private val context: Context) {
             localNotes
         }
 
-        return SafFolderLoadResult(
+        SafFolderLoadResult(
             tasks = loadedTasks,
             doneLines = loadedDoneLines,
             rulesText = loadedRulesText,
@@ -273,7 +281,23 @@ class TickStorageRepository(private val context: Context) {
         )
     }
 
-    fun loadTasks(): List<TodoTask> {
+    private fun syncSafNotesToLocalDir(safNotes: List<Pair<String, String>>) {
+        val incomingNames = HashSet<String>()
+        for ((fname, content) in safNotes) {
+            val safeName = NotesRepository.toHumanReadableFilename(fname, ".md")
+            incomingNames.add(safeName.lowercase())
+            val target = File(notesDir, safeName)
+            AtomicFileWriter.writeAtomically(target, content.trimEnd() + "\n")
+        }
+        // Only remove stale local notes AFTER writing incoming notes atomically
+        notesDir.listFiles()?.forEach { f ->
+            if (f.isFile && f.name.lowercase() !in incomingNames) {
+                runCatching { f.delete() }
+            }
+        }
+    }
+
+    fun loadTasks(): List<TodoTask> = synchronized(ioLock) {
         ensureInitialized()
         val safContent = readFromSafFile("todo.txt")
         val raw = safContent ?: runCatching { todoFile.readText(Charsets.UTF_8) }.getOrDefault("")
@@ -281,20 +305,25 @@ class TickStorageRepository(private val context: Context) {
             recordRollingBackup(todoFile, safContent)
             runCatching { AtomicFileWriter.writeAtomically(todoFile, safContent) }
         }
-        lastSyncedTodoText = raw
-        return TodoParser.parseFile(raw)
+        sharedLastSyncedTodoText = raw
+        TodoParser.parseFile(raw)
     }
 
     /**
      * Writes `todo.txt` atomically and mirrors it to SAF.
+     * Normalizes `rawLine` and clears `isDirty` on returned tasks so search & UI stay in sync.
      * If an external tool (Syncthing, Dropbox, desktop editor) modified the SAF file
-     * since the last sync, performs a lossless 3-way merge via `ConflictMerger` before writing.
+     * since the last sync, performs a lossless 3-way merge via `ConflictMerger` before writing
+     * and writes a `.tick/conflicts/` snapshot if true conflicts occur.
      */
-    fun saveTasks(tasks: List<TodoTask>): List<TodoTask> {
-        val numbered = tasks.mapIndexed { index, task -> task.copy(lineNumber = index + 1) }
-        val localSerialized = TodoParser.serializeFile(numbered)
+    fun saveTasks(tasks: List<TodoTask>): List<TodoTask> = synchronized(ioLock) {
+        val normalized = tasks.mapIndexed { index, task ->
+            val serialized = TodoParser.serializeLine(task)
+            task.copy(lineNumber = index + 1, rawLine = serialized, isDirty = false)
+        }
+        val localSerialized = TodoParser.serializeFile(normalized)
 
-        val baseSnapshot = lastSyncedTodoText
+        val baseSnapshot = sharedLastSyncedTodoText
         val remoteSerialized = if (baseSnapshot != null) readFromSafFile("todo.txt") else null
         val finalSerialized = if (
             baseSnapshot != null &&
@@ -302,7 +331,19 @@ class TickStorageRepository(private val context: Context) {
             remoteSerialized != baseSnapshot &&
             remoteSerialized != localSerialized
         ) {
-            ConflictMerger.mergeThreeWay(baseSnapshot, localSerialized, remoteSerialized).mergedText
+            val mergeRes = ConflictMerger.mergeThreeWay(baseSnapshot, localSerialized, remoteSerialized)
+            if (mergeRes.hasConflict) {
+                runCatching {
+                    val conflictFile = File(conflictsDir, "todo_${System.currentTimeMillis()}.conflict")
+                    val report = buildString {
+                        appendLine("# tick.txt 3-way merge conflict snapshot")
+                        appendLine("# Both local and remote variants were preserved in todo.txt.")
+                        mergeRes.conflictLines.forEach { appendLine(it) }
+                    }
+                    AtomicFileWriter.writeAtomically(conflictFile, report)
+                }
+            }
+            mergeRes.mergedText
         } else {
             localSerialized
         }
@@ -310,11 +351,11 @@ class TickStorageRepository(private val context: Context) {
         recordRollingBackup(todoFile, finalSerialized)
         AtomicFileWriter.writeAtomically(todoFile, finalSerialized)
         writeToSafFile("todo.txt", "text/plain", finalSerialized)
-        lastSyncedTodoText = finalSerialized
-        return if (finalSerialized == localSerialized) numbered else TodoParser.parseFile(finalSerialized)
+        sharedLastSyncedTodoText = finalSerialized
+        if (finalSerialized == localSerialized) normalized else TodoParser.parseFile(finalSerialized)
     }
 
-    fun loadDoneLines(): List<String> {
+    fun loadDoneLines(): List<String> = synchronized(ioLock) {
         ensureInitialized()
         val safContent = readFromSafFile("done.txt")
         val raw = safContent ?: runCatching { doneFile.readText(Charsets.UTF_8) }.getOrDefault("")
@@ -322,69 +363,91 @@ class TickStorageRepository(private val context: Context) {
             recordRollingBackup(doneFile, safContent)
             runCatching { AtomicFileWriter.writeAtomically(doneFile, safContent) }
         }
-        return raw.lines().filter { it.isNotBlank() }
+        raw.lines().filter { it.isNotBlank() }
     }
 
-    fun saveDoneLines(lines: List<String>) {
+    fun saveDoneLines(lines: List<String>) = synchronized(ioLock) {
         val content = if (lines.isEmpty()) "" else lines.joinToString("\n") + "\n"
         recordRollingBackup(doneFile, content)
         AtomicFileWriter.writeAtomically(doneFile, content)
         writeToSafFile("done.txt", "text/plain", content)
     }
 
-    fun loadRulesText(): String {
+    fun loadRulesText(): String = synchronized(ioLock) {
         ensureInitialized()
         val safContent = readFromSafFile("tick.rules.txt")
         if (safContent != null) {
             recordRollingBackup(rulesFile, safContent)
             runCatching { AtomicFileWriter.writeAtomically(rulesFile, safContent) }
         }
-        return safContent ?: runCatching { rulesFile.readText(Charsets.UTF_8) }
+        safContent ?: runCatching { rulesFile.readText(Charsets.UTF_8) }
             .getOrDefault(TickRulesConfig.DEFAULT_RULES_FILE_CONTENT)
     }
 
-    fun saveRulesText(content: String) {
+    fun saveRulesText(content: String) = synchronized(ioLock) {
         recordRollingBackup(rulesFile, content)
         AtomicFileWriter.writeAtomically(rulesFile, content)
         writeToSafFile("tick.rules.txt", "text/plain", content)
     }
 
-    fun loadNotes(): List<NoteFile> {
+    fun loadNotes(): List<NoteFile> = synchronized(ioLock) {
         ensureInitialized()
         val safDir = resolveSafDirectory(prefs.getString(KEY_SAF_URI, null))
         if (safDir != null) {
+            val safNotesSubdirExists = findSubdirIgnoreCase(safDir, "notes") != null
             val safNotes = readNotesFromSafDir(safDir)
-            if (safNotes.isNotEmpty()) {
-                notesDir.listFiles()?.forEach { f ->
-                    if (f.isFile) runCatching { f.delete() }
-                }
-                for ((fname, content) in safNotes) {
-                    val safeName = NotesRepository.toHumanReadableFilename(fname, ".md")
-                    val target = File(notesDir, safeName)
-                    AtomicFileWriter.writeAtomically(target, content.trimEnd() + "\n")
-                }
+            if (safNotes.isNotEmpty() || safNotesSubdirExists) {
+                syncSafNotesToLocalDir(safNotes)
             }
         }
-        return notesRepo.listNotes()
+        notesRepo.listNotes()
     }
 
-    fun saveNote(filename: String, rawContent: String): List<NoteFile> {
+    fun saveNote(filename: String, rawContent: String): List<NoteFile> = synchronized(ioLock) {
         val safeName = NotesRepository.toHumanReadableFilename(filename, ".md")
         val target = File(notesDir, safeName)
         val normalized = rawContent.trimEnd() + "\n"
         AtomicFileWriter.writeAtomically(target, normalized)
         writeNoteToSaf(safeName, normalized)
-        return notesRepo.listNotes()
+        notesRepo.listNotes()
     }
 
-    fun deleteNote(filename: String): List<NoteFile> {
+    /**
+     * Saves a note's Markdown body while preserving any first-line `<!-- tick: rem:... -->`
+     * metadata directive from the existing file (or applying explicit `reminderSpecs`).
+     */
+    fun saveNoteBody(
+        filename: String,
+        bodyContent: String,
+        reminderSpecs: List<String>? = null,
+        previousFilename: String? = null
+    ): List<NoteFile> = synchronized(ioLock) {
+        val safeName = NotesRepository.toHumanReadableFilename(filename, ".md")
+        val existingReminders = reminderSpecs ?: run {
+            val lookupName = previousFilename?.let { NotesRepository.toHumanReadableFilename(it, ".md") } ?: safeName
+            val existingFile = File(notesDir, lookupName).takeIf { it.exists() }
+                ?: File(notesDir, safeName).takeIf { it.exists() }
+            existingFile?.let { notesRepo.parseNoteFile(it).reminderSpecs }.orEmpty()
+        }
+        val savedNote = notesRepo.saveNote(safeName, bodyContent, existingReminders)
+        writeNoteToSaf(safeName, savedNote.rawContent)
+        if (previousFilename != null) {
+            val prevSafe = NotesRepository.toHumanReadableFilename(previousFilename, ".md")
+            if (!prevSafe.equals(safeName, ignoreCase = true)) {
+                deleteNote(prevSafe)
+            }
+        }
+        notesRepo.listNotes()
+    }
+
+    fun deleteNote(filename: String): List<NoteFile> = synchronized(ioLock) {
         val safeName = NotesRepository.toHumanReadableFilename(filename, ".md")
         val target = File(notesDir, safeName)
         if (target.exists()) target.delete()
         File(notesDir, filename).takeIf { it.exists() }?.delete()
         deleteNoteFromSaf(safeName)
         deleteNoteFromSaf(filename)
-        return notesRepo.listNotes()
+        notesRepo.listNotes()
     }
 
     fun loadSettings(): PersistedSettings {
@@ -392,10 +455,10 @@ class TickStorageRepository(private val context: Context) {
         val fontStr = prefs.getString(KEY_FONT_MODE, FontMode.MONOSPACE.name) ?: FontMode.MONOSPACE.name
         val sizeSp = prefs.getInt(KEY_FONT_SIZE, 16)
         val autoSyncCal = prefs.getBoolean(KEY_AUTO_GCAL, true)
-        val rawTimedRem = prefs.getString(KEY_TIMED_REM, "0m/n") ?: "0m/n"
-        val timedRem = "${rawTimedRem.substringBefore("/")}/n"
-        val rawDateRem = prefs.getString(KEY_DATE_REM, "09:00/n") ?: "09:00/n"
-        val dateOnlyRem = "${rawDateRem.substringBefore("/")}/n"
+        val rawTimedRem = prefs.getString(KEY_TIMED_REM, "0m/n")?.trim().orEmpty()
+        val timedRem = if (ReminderSpec.parse(rawTimedRem) != null) rawTimedRem else "0m/n"
+        val rawDateRem = prefs.getString(KEY_DATE_REM, "09:00/n")?.trim().orEmpty()
+        val dateOnlyRem = if (ReminderSpec.parse(rawDateRem) != null) rawDateRem else "09:00/n"
         val safUri = prefs.getString(KEY_SAF_URI, null)
 
         return PersistedSettings(
@@ -463,7 +526,8 @@ class TickStorageRepository(private val context: Context) {
 
     private fun writeDocumentText(doc: DocumentFile, content: String) {
         runCatching {
-            val os = context.contentResolver.openOutputStream(doc.uri, "rwt")
+            val os = context.contentResolver.openOutputStream(doc.uri, "wt")
+                ?: context.contentResolver.openOutputStream(doc.uri, "rwt")
                 ?: context.contentResolver.openOutputStream(doc.uri, "w")
                 ?: context.contentResolver.openOutputStream(doc.uri)
             os?.use { stream ->
@@ -556,6 +620,10 @@ class TickStorageRepository(private val context: Context) {
     }
 
     companion object {
+        private val ioLock = Any()
+        @Volatile
+        private var sharedLastSyncedTodoText: String? = null
+
         const val PREFS_NAME = "tick_txt_preferences"
         private const val KEY_THEME = "pref_theme_mode"
         private const val KEY_FONT_MODE = "pref_font_mode"

@@ -3,10 +3,14 @@ package com.ticktxt.app.ui.screens
 import android.app.NotificationManager
 import android.content.Context
 import android.content.Intent
+import android.media.AudioAttributes
 import android.media.Ringtone
 import android.media.RingtoneManager
 import android.os.Build
 import android.os.Bundle
+import android.os.VibrationEffect
+import android.os.Vibrator
+import android.os.VibratorManager
 import android.view.WindowManager
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.BackHandler
@@ -44,6 +48,8 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.ticktxt.app.core.reminders.AlarmBroadcastReceiver
 import com.ticktxt.app.core.reminders.ReminderScheduler
+import com.ticktxt.app.core.reminders.ReminderSpec
+import com.ticktxt.app.core.reminders.ReminderType
 import com.ticktxt.app.core.storage.TickStorageRepository
 import com.ticktxt.app.ui.ascii.AsciiBoxActionRow
 import com.ticktxt.app.ui.ascii.AsciiBoxAnnotatedBodyRow
@@ -64,19 +70,74 @@ import java.util.concurrent.atomic.AtomicBoolean
 
 object AlarmAudioController {
     private var notifRingtone: Ringtone? = null
+    private var activeVibrator: Vibrator? = null
 
     fun playSystemNotificationBeepOnce(context: Context) {
-        runCatching {
-            notifRingtone?.stop()
-            val uri = RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
-            notifRingtone = RingtoneManager.getRingtone(context.applicationContext, uri)?.apply {
-                play()
+        playForSpec(
+            context = context,
+            spec = ReminderSpec.parse("0m/n")
+        )
+    }
+
+    fun playForSpec(context: Context, spec: ReminderSpec?) {
+        stopAll()
+        val effectiveType = spec?.type ?: ReminderType.NOTIFICATION
+        if (effectiveType == ReminderType.SILENT) return
+
+        val playSound = spec?.soundEnabled ?: true
+        val vibrate = spec?.vibrationEnabled ?: true
+        val repeat = spec?.repeatUntilAck ?: (effectiveType == ReminderType.ALARM)
+
+        if (playSound) {
+            runCatching {
+                val uri = if (effectiveType == ReminderType.ALARM) {
+                    RingtoneManager.getDefaultUri(RingtoneManager.TYPE_ALARM)
+                        ?: RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+                } else {
+                    RingtoneManager.getDefaultUri(RingtoneManager.TYPE_NOTIFICATION)
+                }
+                notifRingtone = RingtoneManager.getRingtone(context.applicationContext, uri)?.apply {
+                    if (effectiveType == ReminderType.ALARM) {
+                        audioAttributes = AudioAttributes.Builder()
+                            .setUsage(AudioAttributes.USAGE_ALARM)
+                            .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                            .build()
+                    }
+                    if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) {
+                        isLooping = repeat
+                    }
+                    play()
+                }
+            }
+        }
+
+        if (vibrate) {
+            runCatching {
+                val vibrator = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                    val vm = context.applicationContext.getSystemService(Context.VIBRATOR_MANAGER_SERVICE) as? VibratorManager
+                    vm?.defaultVibrator
+                } else {
+                    @Suppress("DEPRECATION")
+                    context.applicationContext.getSystemService(Context.VIBRATOR_SERVICE) as? Vibrator
+                }
+                activeVibrator = vibrator
+                if (vibrator?.hasVibrator() == true) {
+                    val effect = if (effectiveType == ReminderType.ALARM || repeat) {
+                        VibrationEffect.createWaveform(longArrayOf(0, 400, 300, 400, 1000), if (repeat) 0 else -1)
+                    } else {
+                        VibrationEffect.createOneShot(220L, VibrationEffect.DEFAULT_AMPLITUDE)
+                    }
+                    vibrator.vibrate(effect)
+                }
             }
         }
     }
 
     fun stopAll() {
         runCatching { notifRingtone?.stop() }
+        notifRingtone = null
+        runCatching { activeVibrator?.cancel() }
+        activeVibrator = null
     }
 }
 
@@ -122,6 +183,9 @@ class FullScreenAlarmActivity : ComponentActivity() {
             ?: currentIntent.getStringExtra("extra_task_title") ?: "scheduled task"
         val rawSpec = currentIntent.getStringExtra(ReminderScheduler.EXTRA_RAW_SPEC)
             ?: currentIntent.getStringExtra("extra_raw_spec") ?: "0m/n"
+        val parsedTypeCode = ReminderSpec.parse(rawSpec)?.type?.code
+            ?: currentIntent.getStringExtra(ReminderScheduler.EXTRA_REMINDER_TYPE)
+            ?: "n"
         val notifId = currentIntent.getIntExtra("extra_notif_id", (reminderId.hashCode() and 0x7FFFFFFF).coerceAtLeast(100))
         activeNotifId = notifId
 
@@ -161,7 +225,7 @@ class FullScreenAlarmActivity : ComponentActivity() {
                             putExtra(ReminderScheduler.EXTRA_TASK_ID, taskId)
                             putExtra(ReminderScheduler.EXTRA_RAW_SPEC, rawSpec)
                             putExtra(ReminderScheduler.EXTRA_TASK_TITLE, taskTitle)
-                            putExtra(ReminderScheduler.EXTRA_REMINDER_TYPE, "n")
+                            putExtra(ReminderScheduler.EXTRA_REMINDER_TYPE, parsedTypeCode)
                             putExtra(ReminderScheduler.EXTRA_SNOOZE_PRESET, presetSpec)
                             putExtra("extra_notif_id", notifId)
                         }

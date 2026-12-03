@@ -24,6 +24,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.input.pointer.util.VelocityTracker
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
@@ -65,6 +66,8 @@ fun AsciiSnoozeWheelPopup(
 ) {
     val palette = LocalTickPalette.current
     val haptics = LocalHapticFeedback.current
+    val density = LocalDensity.current
+    val stepThresholdPx = remember(density) { with(density) { 20.dp.toPx() } }
     val coroutineScope = rememberCoroutineScope()
     val monoFont = FontFamily.Monospace
     val nowDt = remember { LocalDateTime.now().withSecond(0).withNano(0) }
@@ -85,10 +88,10 @@ fun AsciiSnoozeWheelPopup(
         }
     }
 
-    // Calendar Wheel State
+    // Calendar Wheel State (preserve exact initial minute instead of silently rounding down)
     var selectedDate by remember { mutableStateOf(baseDt.toLocalDate()) }
     var selectedHour by remember { mutableIntStateOf(baseDt.hour) }
-    var selectedMinute by remember { mutableIntStateOf((baseDt.minute / 5) * 5) }
+    var selectedMinute by remember { mutableIntStateOf(baseDt.minute) }
 
     // Granular Offset Wheel State (only used when isSnoozeMode == true and wheelMode == "offset")
     var offsetAmount by remember { mutableIntStateOf(10) }
@@ -275,7 +278,7 @@ fun AsciiSnoozeWheelPopup(
                             ) { change, dragAmount ->
                                 velocityTracker.addPosition(change.uptimeMillis, change.position)
                                 dragAccumCol1 += dragAmount
-                                val stepThreshold = 26f
+                                val stepThreshold = stepThresholdPx
                                 while (dragAccumCol1 <= -stepThreshold) {
                                     dragAccumCol1 += stepThreshold
                                     stepCol1(1)
@@ -344,7 +347,7 @@ fun AsciiSnoozeWheelPopup(
                             ) { change, dragAmount ->
                                 velocityTracker.addPosition(change.uptimeMillis, change.position)
                                 dragAccumCol2 += dragAmount
-                                val stepThreshold = 26f
+                                val stepThreshold = stepThresholdPx
                                 while (dragAccumCol2 <= -stepThreshold) {
                                     dragAccumCol2 += stepThreshold
                                     stepCol2(1)
@@ -412,7 +415,7 @@ fun AsciiSnoozeWheelPopup(
                             ) { change, dragAmount ->
                                 velocityTracker.addPosition(change.uptimeMillis, change.position)
                                 dragAccumCol3 += dragAmount
-                                val stepThreshold = 26f
+                                val stepThreshold = stepThresholdPx
                                 while (dragAccumCol3 <= -stepThreshold) {
                                     dragAccumCol3 += stepThreshold
                                     stepCol3(1)

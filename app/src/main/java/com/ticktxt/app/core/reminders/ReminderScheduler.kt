@@ -1,15 +1,18 @@
 package com.ticktxt.app.core.reminders
 
 import android.app.AlarmManager
+import android.app.NotificationManager
 import android.app.PendingIntent
 import android.content.Context
 import android.content.Intent
 import android.os.Build
 import android.os.PowerManager
+import com.ticktxt.app.MainActivity
+import com.ticktxt.app.core.notes.NoteFile
 import com.ticktxt.app.core.storage.TickStorageRepository
 import com.ticktxt.app.core.todotxt.TodoTask
-import com.ticktxt.app.ui.screens.FullScreenAlarmActivity
 import java.io.File
+import java.time.LocalTime
 import java.time.ZonedDateTime
 import java.util.concurrent.ConcurrentHashMap
 
@@ -30,6 +33,7 @@ data class PermissionDiagnostics(
 class ReminderScheduler(private val context: Context) {
 
     private val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
+    private val notificationManager = context.getSystemService(Context.NOTIFICATION_SERVICE) as NotificationManager
     private val powerManager = context.getSystemService(Context.POWER_SERVICE) as PowerManager
     private val diffPrefs = context.getSharedPreferences(DIFF_PREFS_NAME, Context.MODE_PRIVATE)
     private val snoozeStateFile: File by lazy {
@@ -37,28 +41,57 @@ class ReminderScheduler(private val context: Context) {
         File(tickDir, "alarm-state.json")
     }
 
+    fun getSnoozeStateStore(): SnoozeStateStore = SnoozeStateStore(snoozeStateFile)
+
     fun canScheduleExact(): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-            runCatching { alarmManager.canScheduleExactAlarms() }.getOrDefault(true)
+            runCatching { alarmManager.canScheduleExactAlarms() }.getOrDefault(false)
         } else {
             true
         }
     }
 
     fun isIgnoringBatteryOptimizations(): Boolean {
-        return powerManager.isIgnoringBatteryOptimizations(context.packageName)
+        return runCatching { powerManager.isIgnoringBatteryOptimizations(context.packageName) }.getOrDefault(false)
+    }
+
+    fun areNotificationsEnabled(): Boolean {
+        return runCatching { notificationManager.areNotificationsEnabled() }.getOrDefault(true)
+    }
+
+    fun canUseFullScreenIntent(): Boolean {
+        return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.UPSIDE_DOWN_CAKE) {
+            runCatching { notificationManager.canUseFullScreenIntent() }.getOrDefault(false)
+        } else {
+            true
+        }
+    }
+
+    fun getPermissionDiagnostics(): PermissionDiagnostics {
+        ensureCacheLoaded()
+        return PermissionDiagnostics(
+            canScheduleExactAlarms = canScheduleExact(),
+            ignoringBatteryOptimizations = isIgnoringBatteryOptimizations(),
+            notificationsEnabled = areNotificationsEnabled(),
+            fullScreenIntentAllowed = canUseFullScreenIntent(),
+            scheduledCount = scheduledCache.size
+        )
     }
 
     /**
      * Optimization #1: Incremental Diff-Based Alarm Sync.
-     * Compares desired future reminder triggers against `scheduledCache`:
-     * - Cancels any previously scheduled reminderId that was removed or completed.
-     * - Registers `AlarmManager.setAlarmClock` ONLY for newly added or modified trigger times.
+     * Compares desired future reminder triggers (tasks + notes) against `scheduledCache`:
+     * - Cancels any previously scheduled reminderId that was removed or completed (except `protectedReminderIds`).
+     * - Registers alarms ONLY for newly added or modified trigger times.
      */
     fun syncTaskSchedules(
         tasks: List<TodoTask>,
         now: ZonedDateTime = ZonedDateTime.now(),
-        forceAll: Boolean = false
+        forceAll: Boolean = false,
+        notes: List<NoteFile> = emptyList(),
+        protectedReminderIds: Set<String> = emptySet(),
+        defaultMorningTime: LocalTime = LocalTime.of(9, 0),
+        defaultMaxSnoozes: Int = 5
     ) {
         ensureCacheLoaded()
         val nowMs = System.currentTimeMillis()
@@ -70,9 +103,12 @@ class ReminderScheduler(private val context: Context) {
             val instances = ReminderScheduleCalculator.computeSchedulesForTask(
                 task = task,
                 now = now,
+                defaultMorningTime = defaultMorningTime,
+                defaultMaxSnoozes = defaultMaxSnoozes,
                 snoozeStore = snoozeStore
             )
             for (inst in instances) {
+                if (inst.reminderId in protectedReminderIds) continue
                 val targetMs = inst.triggerAt.toInstant().toEpochMilli()
                 if (targetMs > nowMs - 5_000L) {
                     desired[inst.reminderId] = inst to targetMs
@@ -80,7 +116,23 @@ class ReminderScheduler(private val context: Context) {
             }
         }
 
-        val staleIds = scheduledCache.keys.filter { it !in desired.keys }
+        for (note in notes) {
+            val instances = ReminderScheduleCalculator.computeSchedulesForNote(
+                note = note,
+                now = now,
+                defaultMaxSnoozes = defaultMaxSnoozes,
+                snoozeStore = snoozeStore
+            )
+            for (inst in instances) {
+                if (inst.reminderId in protectedReminderIds) continue
+                val targetMs = inst.triggerAt.toInstant().toEpochMilli()
+                if (targetMs > nowMs - 5_000L) {
+                    desired[inst.reminderId] = inst to targetMs
+                }
+            }
+        }
+
+        val staleIds = scheduledCache.keys.filter { it !in desired.keys && it !in protectedReminderIds }
         val prefsEditor = diffPrefs.edit()
         var changed = false
 
@@ -161,27 +213,36 @@ class ReminderScheduler(private val context: Context) {
         scheduledCache[reminderId] = safeTriggerMs
         diffPrefs.edit().putLong(reminderId, safeTriggerMs).apply()
 
+        val parsedType = ReminderType.fromCode(typeCode)
+        val isImminent = (safeTriggerMs - System.currentTimeMillis()) <= 24L * 3_600_000L
+        val useAlarmClock = parsedType == ReminderType.ALARM || (parsedType == ReminderType.NOTIFICATION && isImminent)
+
         try {
             if (canScheduleExact()) {
-                val showIntent = PendingIntent.getActivity(
-                    context,
-                    requestCode,
-                    Intent(context, FullScreenAlarmActivity::class.java).apply {
-                        putExtra(EXTRA_REMINDER_ID, reminderId)
-                        putExtra(EXTRA_TASK_ID, taskStableId)
-                        putExtra(EXTRA_RAW_SPEC, rawSpec)
-                        putExtra(EXTRA_TASK_TITLE, taskDescription)
-                        putExtra(EXTRA_REMINDER_TYPE, typeCode)
-                    },
-                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-                )
-                // setAlarmClock is never throttled by Doze and guarantees exact second-level delivery
-                val clockInfo = AlarmManager.AlarmClockInfo(safeTriggerMs, showIntent)
-                alarmManager.setAlarmClock(clockInfo, pendingIntent)
+                if (useAlarmClock) {
+                    // Tapping the Android status-bar alarm icon opens MainActivity cleanly instead of a premature ringing screen
+                    val showIntent = PendingIntent.getActivity(
+                        context,
+                        requestCode,
+                        Intent(context, MainActivity::class.java).apply {
+                            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+                        },
+                        PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+                    )
+                    val clockInfo = AlarmManager.AlarmClockInfo(safeTriggerMs, showIntent)
+                    alarmManager.setAlarmClock(clockInfo, pendingIntent)
+                } else {
+                    alarmManager.setExactAndAllowWhileIdle(
+                        AlarmManager.RTC_WAKEUP,
+                        safeTriggerMs,
+                        pendingIntent
+                    )
+                }
             } else {
-                alarmManager.setExactAndAllowWhileIdle(
+                alarmManager.setWindow(
                     AlarmManager.RTC_WAKEUP,
                     safeTriggerMs,
+                    2_000L,
                     pendingIntent
                 )
             }

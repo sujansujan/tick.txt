@@ -1,5 +1,6 @@
 package com.ticktxt.app
 
+import com.ticktxt.app.core.notes.NotesRepository
 import com.ticktxt.app.core.reminders.*
 import com.ticktxt.app.core.todotxt.TodoParser
 import org.junit.jupiter.api.Assertions.*
@@ -85,5 +86,43 @@ class ReminderEngineTest {
         assertEquals(LocalDate.of(2026, 11, 3), task.dueDate)
         assertEquals(LocalTime.of(14, 0), task.dueTime)
         assertEquals(line, TodoParser.serializeLine(task))
+    }
+
+    @Test
+    fun `computes note reminders and enforces max snooze cap`(@TempDir tempDir: File) {
+        val stateFile = File(tempDir, "alarm-state.json")
+        val snoozeStore = SnoozeStateStore(stateFile)
+        val zone = ZoneId.of("Asia/Kathmandu")
+        val now = ZonedDateTime.of(2026, 11, 1, 19, 0, 0, 0, zone)
+
+        val note = NotesRepository.parseNoteContent(
+            filename = "packing-list.md",
+            raw = "<!-- tick: rem:2026-11-05@07:30/a/svm1 -->\n# Packing List\n- [ ] Passport\n"
+        )
+        val noteSchedules = ReminderScheduleCalculator.computeSchedulesForNote(
+            note = note,
+            now = now,
+            snoozeStore = snoozeStore
+        )
+        assertEquals(1, noteSchedules.size)
+        assertEquals("note:packing-list.md", noteSchedules[0].taskStableId)
+        assertEquals(ZonedDateTime.of(2026, 11, 5, 7, 30, 0, 0, zone), noteSchedules[0].triggerAt)
+        assertEquals(1, noteSchedules[0].maxSnoozes)
+
+        val firstSnooze = snoozeStore.recordSnooze(
+            noteSchedules[0].taskStableId,
+            "2026-11-05@07:30/a/svm1",
+            now.plusHours(1).toInstant().toEpochMilli(),
+            maxSnoozesAllowed = 1
+        )
+        assertTrue(firstSnooze)
+
+        val secondSnooze = snoozeStore.recordSnooze(
+            noteSchedules[0].taskStableId,
+            "2026-11-05@07:30/a/svm1",
+            now.plusHours(2).toInstant().toEpochMilli(),
+            maxSnoozesAllowed = 1
+        )
+        assertFalse(secondSnooze)
     }
 }

@@ -1,5 +1,6 @@
 package com.ticktxt.app.core.notes
 
+import com.ticktxt.app.core.todotxt.TodoParser
 import com.ticktxt.app.core.todotxt.TodoTask
 
 data class SearchHit(
@@ -32,14 +33,15 @@ class PlainTextSearchIndex {
         val hits = mutableListOf<SearchHit>()
 
         for (task in indexedTasks) {
-            val haystack = task.rawLine.lowercase()
+            val serialized = TodoParser.serializeLine(task)
+            val haystack = serialized.lowercase()
             if (terms.all { term -> haystack.contains(term) }) {
                 hits.add(
                     SearchHit(
                         kind = "task",
                         id = task.stableId,
                         title = task.description,
-                        previewLine = task.rawLine,
+                        previewLine = serialized,
                         matchedTags = task.projects.map { "+$it" } + task.contexts.map { "@$it" } +
                             task.linkedNotes.map { "note:$it" }
                     )

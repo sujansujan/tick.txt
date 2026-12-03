@@ -1,7 +1,10 @@
 package com.ticktxt.app.core.todotxt
 
+import com.ticktxt.app.core.reminders.ReminderSpec
+import com.ticktxt.app.core.reminders.ReminderTrigger
 import java.time.DayOfWeek
 import java.time.LocalDate
+import java.time.LocalDateTime
 import java.time.temporal.ChronoUnit
 
 /**
@@ -37,12 +40,29 @@ object RecurrenceCalculator {
             'm' -> baseDate.plusMonths(rule.amount.toLong())
             'y' -> baseDate.plusYears(rule.amount.toLong())
             'b' -> {
+                val total = rule.amount.toLong()
                 var current = baseDate
-                var remaining = rule.amount
-                while (remaining > 0) {
-                    current = current.plusDays(1)
-                    if (current.dayOfWeek != DayOfWeek.SATURDAY && current.dayOfWeek != DayOfWeek.SUNDAY) {
-                        remaining--
+                var remaining = total
+                when (current.dayOfWeek) {
+                    DayOfWeek.SATURDAY -> {
+                        current = current.plusDays(2)
+                        remaining -= 1
+                    }
+                    DayOfWeek.SUNDAY -> {
+                        current = current.plusDays(1)
+                        remaining -= 1
+                    }
+                    else -> Unit
+                }
+                if (remaining > 0) {
+                    val fullWeeks = remaining / 5L
+                    var extraDays = (remaining % 5L).toInt()
+                    current = current.plusWeeks(fullWeeks)
+                    while (extraDays > 0) {
+                        current = current.plusDays(1)
+                        if (current.dayOfWeek != DayOfWeek.SATURDAY && current.dayOfWeek != DayOfWeek.SUNDAY) {
+                            extraDays--
+                        }
                     }
                 }
                 current
@@ -63,7 +83,19 @@ object RecurrenceCalculator {
             creationDate = completionDate,
             isDirty = true
         )
-        spawned = TodoParser.withUpdatedTag(spawned, "due", nextDue.toString())
+        // Preserve inline ISO time if the source used `due:YYYY-MM-DDTHH:mm`
+        val rawDue = completedSource.getTagValue("due")
+        val nextDueValue = if (rawDue != null && 'T' in rawDue) {
+            "${nextDue}T${rawDue.substringAfter('T')}"
+        } else {
+            nextDue.toString()
+        }
+        spawned = TodoParser.withUpdatedTag(spawned, "due", nextDueValue)
+
+        // Detach previous Google Calendar event ID so the new occurrence syncs independently
+        if (spawned.getTagValue("gcal") != null) {
+            spawned = TodoParser.withUpdatedTag(spawned, "gcal", null)
+        }
 
         val currentThreshold = completedSource.thresholdDate
         if (currentThreshold != null) {
@@ -74,6 +106,36 @@ object RecurrenceCalculator {
                 advanceDate(currentThreshold, rule)
             }
             spawned = TodoParser.withUpdatedTag(spawned, "t", nextThreshold.toString())
+        }
+
+        // Advance any absolute `rem:YYYY-MM-DD@HH:mm` reminders alongside the recurrence
+        if (completedSource.reminderSpecs.isNotEmpty()) {
+            var anyAbsoluteUpdated = false
+            val updatedReminders = completedSource.reminderSpecs.map { rawRem ->
+                val spec = ReminderSpec.parse(rawRem)
+                val trigger = spec?.trigger
+                if (spec != null && trigger is ReminderTrigger.AbsoluteDateTime) {
+                    anyAbsoluteUpdated = true
+                    val remDate = trigger.dateTime.toLocalDate()
+                    val nextRemDate = if (currentDue != null) {
+                        val leadDays = ChronoUnit.DAYS.between(remDate, currentDue)
+                        nextDue.minusDays(leadDays)
+                    } else {
+                        advanceDate(remDate, rule)
+                    }
+                    val updatedSpec = spec.copy(
+                        trigger = ReminderTrigger.AbsoluteDateTime(
+                            LocalDateTime.of(nextRemDate, trigger.dateTime.toLocalTime())
+                        )
+                    )
+                    updatedSpec.toCanonicalSpec()
+                } else {
+                    rawRem
+                }
+            }
+            if (anyAbsoluteUpdated) {
+                spawned = TodoParser.withReplacedMultiTag(spawned, "rem", updatedReminders)
+            }
         }
         return spawned
     }

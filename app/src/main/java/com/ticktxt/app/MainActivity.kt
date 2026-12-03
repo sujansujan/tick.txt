@@ -2,21 +2,22 @@ package com.ticktxt.app
 
 import android.Manifest
 import android.content.Intent
+import android.content.pm.PackageManager
 import android.os.Build
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
+import androidx.core.content.ContextCompat
+import androidx.lifecycle.ViewModelProvider
 import com.ticktxt.app.core.reminders.AlarmBroadcastReceiver
-import com.ticktxt.app.core.storage.TickStorageRepository
 import com.ticktxt.app.ui.screens.MainScreen
+import com.ticktxt.app.ui.screens.TickViewModel
 import com.ticktxt.app.ui.theme.TickTxtTheme
-import com.ticktxt.app.widget.TickAsciiWidgetProvider
 
 class MainActivity : ComponentActivity() {
 
@@ -29,33 +30,29 @@ class MainActivity : ComponentActivity() {
 
         AlarmBroadcastReceiver.ensureChannel(this)
 
-        if (Build.VERSION.SDK_INT >= 33) {
+        if (Build.VERSION.SDK_INT >= 33 &&
+            ContextCompat.checkSelfPermission(this, Manifest.permission.POST_NOTIFICATIONS) != PackageManager.PERMISSION_GRANTED
+        ) {
             requestPermissions(arrayOf(Manifest.permission.POST_NOTIFICATIONS), 1001)
         }
 
         handleIncomingIntent(intent)
-        val storageRepo = TickStorageRepository(applicationContext)
+        val viewModel = ViewModelProvider(this)[TickViewModel::class.java]
 
         setContent {
-            var persistedSettings by remember { mutableStateOf(storageRepo.loadSettings()) }
+            val uiState by viewModel.uiState.collectAsState()
             val incomingSharedText by incomingSharedTextState
             val quickAddNonce by quickAddRequestNonce
 
             TickTxtTheme(
-                themeMode = persistedSettings.themeMode,
-                fontMode = persistedSettings.fontMode
+                themeMode = uiState.settings.themeMode,
+                fontMode = uiState.settings.fontMode
             ) {
                 MainScreen(
-                    storageRepo = storageRepo,
-                    settings = persistedSettings,
+                    viewModel = viewModel,
                     initialSharedText = incomingSharedText,
                     quickAddNonce = quickAddNonce,
-                    onConsumeSharedText = { incomingSharedTextState.value = null },
-                    onUpdateSettings = { updated ->
-                        persistedSettings = updated
-                        storageRepo.saveSettings(updated)
-                        TickAsciiWidgetProvider.refreshAllWidgets(applicationContext)
-                    }
+                    onConsumeSharedText = { incomingSharedTextState.value = null }
                 )
             }
         }

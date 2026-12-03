@@ -1288,7 +1288,7 @@ fun AddTaskDialog(
 }
 
 /**
- * Pure-ASCII modal for inspecting and resolving `.tick/conflicts/*.conflict` snapshots
+ * Pure-ASCII modal for inspecting and resolving `.tick/conflicts/` snapshot files
  * generated when concurrent external Syncthing/Dropbox edits collide with local edits.
  */
 @Composable

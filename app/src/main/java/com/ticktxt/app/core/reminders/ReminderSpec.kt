@@ -54,7 +54,11 @@ data class ReminderSpec(
             if (repeatUntilAck) append("r")
             if (maxSnoozes != null) append("m$maxSnoozes")
         }
-        val defaultFlags = if (type == ReminderType.SILENT) "" else "sv"
+        val defaultFlags = when (type) {
+            ReminderType.SILENT -> ""
+            ReminderType.ALARM -> "svr"
+            ReminderType.NOTIFICATION -> "sv"
+        }
         return if (type == ReminderType.NOTIFICATION && flagStr == defaultFlags && maxSnoozes == null) {
             triggerStr
         } else if (flagStr == defaultFlags && maxSnoozes == null) {

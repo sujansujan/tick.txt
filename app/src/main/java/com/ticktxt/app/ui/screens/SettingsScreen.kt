@@ -20,6 +20,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.unit.dp
 import com.ticktxt.app.core.reminders.PermissionDiagnostics
 import com.ticktxt.app.core.storage.PersistedSettings
+import com.ticktxt.app.core.storage.SwipeLeftAction
 import com.ticktxt.app.ui.ascii.AsciiBoxActionRow
 import com.ticktxt.app.ui.ascii.AsciiBoxBodyRow
 import com.ticktxt.app.ui.ascii.AsciiBoxOptionRow
@@ -53,6 +54,7 @@ fun SettingsScreen(
     permissionDiagnostics: PermissionDiagnostics = PermissionDiagnostics(true, false, true, true, 0),
     backupCount: Int = 0,
     completedCount: Int = 0,
+    conflictCount: Int = 0,
     onUpdateSettings: (PersistedSettings) -> Unit,
     onSyncAllToGoogleCalendar: () -> Unit,
     onPickFolderWithSaf: () -> Unit,
@@ -60,6 +62,7 @@ fun SettingsScreen(
     onOpenSavedFileLocation: () -> Unit,
     onEditRulesFile: () -> Unit = {},
     onEditRawTodoFile: () -> Unit = {},
+    onOpenConflicts: () -> Unit = {},
     onArchiveCompletedTasks: () -> Unit,
     onRestoreLatestBackup: () -> Unit = {},
     onFireImmediateNotification: () -> Unit
@@ -116,6 +119,14 @@ fun SettingsScreen(
                 activeColor = palette.project,
                 fontSizeSp = baseSp
             )
+            AsciiBoxOptionRow(
+                label = "Swipe<-",
+                options = SwipeLeftAction.entries.map { it to it.label },
+                selectedValue = settings.swipeLeftAction,
+                onSelect = { onUpdateSettings(settings.copy(swipeLeftAction = it)) },
+                activeColor = palette.priorityB,
+                fontSizeSp = (baseSp - 1).coerceAtLeast(12)
+            )
             AsciiHorizontalBorder()
         }
 
@@ -162,6 +173,26 @@ fun SettingsScreen(
                     )
                 },
                 activeColor = palette.priorityB,
+                fontSizeSp = (baseSp - 1).coerceAtLeast(12)
+            )
+            val digestSelection = if (settings.dailyDigestEnabled) settings.dailyDigestTime else "OFF"
+            AsciiBoxOptionRow(
+                label = "Brief",
+                options = listOf(
+                    "OFF" to "Off",
+                    "07:30" to "07:30",
+                    "08:30" to "08:30",
+                    "09:00" to "09:00"
+                ),
+                selectedValue = digestSelection,
+                onSelect = { choice ->
+                    if (choice == "OFF") {
+                        onUpdateSettings(settings.copy(dailyDigestEnabled = false))
+                    } else {
+                        onUpdateSettings(settings.copy(dailyDigestEnabled = true, dailyDigestTime = choice))
+                    }
+                },
+                activeColor = palette.contextTag,
                 fontSizeSp = (baseSp - 1).coerceAtLeast(12)
             )
             val diagSummary = buildString {
@@ -288,10 +319,13 @@ fun SettingsScreen(
             )
             AsciiHorizontalBorder(corner = "|")
             AsciiBoxActionRow(
-                actions = listOf(
-                    Triple<String, Color, () -> Unit>("[~ Edit Rules]", palette.project) { onEditRulesFile() },
-                    Triple<String, Color, () -> Unit>("[# Raw todo.txt]", palette.contextTag) { onEditRawTodoFile() }
-                ),
+                actions = buildList {
+                    add(Triple<String, Color, () -> Unit>("[~ Edit Rules]", palette.project) { onEditRulesFile() })
+                    add(Triple<String, Color, () -> Unit>("[# Raw todo.txt]", palette.contextTag) { onEditRawTodoFile() })
+                    if (conflictCount > 0) {
+                        add(Triple<String, Color, () -> Unit>("[! Conflicts ($conflictCount)]", palette.priorityA) { onOpenConflicts() })
+                    }
+                },
                 fontSizeSp = (baseSp - 1).coerceAtLeast(12)
             )
             AsciiHorizontalBorder(corner = "|")

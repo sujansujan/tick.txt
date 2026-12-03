@@ -8,6 +8,7 @@ import androidx.lifecycle.viewModelScope
 import com.ticktxt.app.core.calendar.GoogleCalendarSyncManager
 import com.ticktxt.app.core.nlp.RulesEngine
 import com.ticktxt.app.core.nlp.SmartAddParseResult
+import com.ticktxt.app.core.nlp.SmartAddParser
 import com.ticktxt.app.core.nlp.TickRulesConfig
 import com.ticktxt.app.core.notes.NoteFile
 import com.ticktxt.app.core.notes.NotesRepository
@@ -16,7 +17,9 @@ import com.ticktxt.app.core.reminders.PermissionDiagnostics
 import com.ticktxt.app.core.reminders.ReminderScheduleCalculator
 import com.ticktxt.app.core.reminders.ReminderScheduler
 import com.ticktxt.app.core.reminders.ReminderSpec
+import com.ticktxt.app.core.storage.ConflictSnapshot
 import com.ticktxt.app.core.storage.PersistedSettings
+import com.ticktxt.app.core.storage.TaskSortMode
 import com.ticktxt.app.core.storage.TickStorageRepository
 import com.ticktxt.app.core.todotxt.RawToken
 import com.ticktxt.app.core.todotxt.TodoParser
@@ -35,6 +38,8 @@ import kotlinx.coroutines.flow.update
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.LocalTime
 import java.time.ZonedDateTime
 import java.time.format.DateTimeFormatter
 
@@ -51,6 +56,8 @@ data class TickUiState(
     val rulesText: String = TickRulesConfig.DEFAULT_RULES_FILE_CONTENT,
     val activeRules: TickRulesConfig = TickRulesConfig(),
     val notes: List<NoteFile> = emptyList(),
+    val activeSnoozes: Map<String, Long> = emptyMap(),
+    val conflictSnapshots: List<ConflictSnapshot> = emptyList(),
     val backupCount: Int = 0,
     val isInitialLoadDone: Boolean = false,
     val permissionDiagnostics: PermissionDiagnostics = PermissionDiagnostics(
@@ -65,8 +72,10 @@ data class TickUiState(
     val showSearchBar: Boolean = false,
     val searchQuery: String = "",
     val statusBanner: String? = null,
-    val undoSnapshot: UndoSnapshot? = null,
+    val undoStack: List<UndoSnapshot> = emptyList(),
+    val showBannerUndo: Boolean = false,
     val activeAlarmOverlay: ActiveAlarmPayload? = null,
+    val viewingConflict: ConflictSnapshot? = null,
     // Dialog / editor drafts preserved across configuration changes
     val showAddTaskPopup: Boolean = false,
     val smartInput: String = "",
@@ -80,6 +89,7 @@ data class TickUiState(
     val noteEditMode: Boolean = false,
     val noteDraftName: String = "",
     val noteDraftText: String = "",
+    val noteDraftReminders: List<String> = emptyList(),
     val rawEditorKind: String? = null,
     val rawEditorDraft: String = ""
 )
@@ -113,16 +123,20 @@ class TickViewModel(application: Application) : AndroidViewModel(application) {
         viewModelScope.launch(Dispatchers.IO) {
             val loaded = storageRepo.loadAllFromSafFolder()
             val baks = storageRepo.getTodoBackupCount()
+            val conflicts = storageRepo.listConflictSnapshots()
             val settings = _uiState.value.settings
             val rules = computeActiveRules(loaded.rulesText, settings, loaded.tasks, loaded.doneLines)
+            val now = ZonedDateTime.now()
             scheduler.syncTaskSchedules(
                 tasks = loaded.tasks,
-                now = ZonedDateTime.now(),
+                now = now,
                 notes = loaded.notes,
                 defaultMorningTime = rules.morningTime,
                 defaultMaxSnoozes = rules.maxSnoozes
             )
+            syncDailyDigestAndMidnight(settings, rules, now)
             val diag = scheduler.getPermissionDiagnostics()
+            val snoozes = scheduler.getActiveSnoozes()
             _uiState.update {
                 it.copy(
                     tasks = loaded.tasks,
@@ -130,12 +144,27 @@ class TickViewModel(application: Application) : AndroidViewModel(application) {
                     rulesText = loaded.rulesText,
                     activeRules = rules,
                     notes = loaded.notes,
+                    activeSnoozes = snoozes,
+                    conflictSnapshots = conflicts,
                     backupCount = baks,
                     permissionDiagnostics = diag,
                     isInitialLoadDone = true
                 )
             }
         }
+    }
+
+    private fun syncDailyDigestAndMidnight(
+        settings: PersistedSettings,
+        rules: TickRulesConfig,
+        now: ZonedDateTime = ZonedDateTime.now()
+    ) {
+        val digestTime = rules.dailyDigestTime
+            ?: TodoParser.parseTimeOrNull(settings.dailyDigestTime)
+            ?: LocalTime.of(8, 30)
+        val enabled = settings.dailyDigestEnabled || rules.dailyDigestTime != null
+        scheduler.scheduleDailyDigest(enabled, digestTime, now)
+        scheduler.scheduleMidnightRollover(now)
     }
 
     private fun computeActiveRules(
@@ -162,29 +191,47 @@ class TickViewModel(application: Application) : AndroidViewModel(application) {
 
     fun showStatus(message: String?, undo: UndoSnapshot? = null) {
         bannerDismissJob?.cancel()
-        _uiState.update {
-            it.copy(
+        _uiState.update { current ->
+            val nextStack = if (undo != null) {
+                (current.undoStack + undo).takeLast(MAX_UNDO_STACK)
+            } else {
+                current.undoStack
+            }
+            current.copy(
                 statusBanner = message,
-                undoSnapshot = if (message != null) undo else null
+                undoStack = nextStack,
+                showBannerUndo = message != null && undo != null
             )
         }
         if (message != null) {
             bannerDismissJob = viewModelScope.launch {
-                delay(4000L)
-                _uiState.update { it.copy(statusBanner = null, undoSnapshot = null) }
+                delay(4200L)
+                _uiState.update { it.copy(statusBanner = null, showBannerUndo = false) }
             }
         }
     }
 
-    fun clearStatus() = showStatus(null, null)
+    fun clearStatus() {
+        bannerDismissJob?.cancel()
+        _uiState.update { it.copy(statusBanner = null, showBannerUndo = false) }
+    }
 
     fun updateSettings(updated: PersistedSettings) {
         _uiState.update { it.copy(settings = updated) }
         scheduleRulesRecompute()
         persistIoScope.launch {
             storageRepo.saveSettings(updated)
+            syncDailyDigestAndMidnight(updated, _uiState.value.activeRules)
             TickAsciiWidgetProvider.refreshAllWidgets(appContext)
         }
+    }
+
+    fun cycleSortMode() {
+        val current = _uiState.value.settings
+        val modes = TaskSortMode.entries
+        val next = modes[(modes.indexOf(current.sortMode) + 1) % modes.size]
+        updateSettings(current.copy(sortMode = next))
+        showStatus("[Sort: ${next.label}]")
     }
 
     fun refreshOnResume() {
@@ -192,6 +239,19 @@ class TickViewModel(application: Application) : AndroidViewModel(application) {
         _uiState.update { it.copy(permissionDiagnostics = diag) }
         if (!_uiState.value.isInitialLoadDone) return
         viewModelScope.launch(Dispatchers.IO) {
+            val snoozes = scheduler.getActiveSnoozes()
+            val conflicts = storageRepo.listConflictSnapshots()
+            // Skip expensive SAF stream reads if SAF file timestamps & sizes haven't changed
+            if (!storageRepo.hasSafChangedSinceLastLoad()) {
+                _uiState.update {
+                    it.copy(
+                        activeSnoozes = snoozes,
+                        conflictSnapshots = conflicts,
+                        permissionDiagnostics = scheduler.getPermissionDiagnostics()
+                    )
+                }
+                return@launch
+            }
             val res = storageRepo.loadAllFromSafFolder()
             val latestBaks = storageRepo.getTodoBackupCount()
             val settings = _uiState.value.settings
@@ -211,6 +271,8 @@ class TickViewModel(application: Application) : AndroidViewModel(application) {
                     rulesText = res.rulesText,
                     activeRules = rules,
                     notes = res.notes,
+                    activeSnoozes = snoozes,
+                    conflictSnapshots = storageRepo.listConflictSnapshots(),
                     backupCount = latestBaks,
                     permissionDiagnostics = freshDiag
                 )
@@ -223,7 +285,14 @@ class TickViewModel(application: Application) : AndroidViewModel(application) {
             val freshTasks = storageRepo.loadTasks()
             TickAsciiWidgetProvider.refreshAllWidgets(appContext)
             val diag = scheduler.getPermissionDiagnostics()
-            _uiState.update { it.copy(tasks = freshTasks, permissionDiagnostics = diag) }
+            val snoozes = scheduler.getActiveSnoozes()
+            _uiState.update {
+                it.copy(
+                    tasks = freshTasks,
+                    activeSnoozes = snoozes,
+                    permissionDiagnostics = diag
+                )
+            }
             scheduleRulesRecompute()
             withContext(Dispatchers.Main) {
                 showStatus(statusMsg, undo = null)
@@ -247,6 +316,8 @@ class TickViewModel(application: Application) : AndroidViewModel(application) {
             )
             TickAsciiWidgetProvider.refreshAllWidgets(appContext)
             val diag = scheduler.getPermissionDiagnostics()
+            val snoozes = scheduler.getActiveSnoozes()
+            val conflicts = storageRepo.listConflictSnapshots()
             _uiState.update {
                 it.copy(
                     tasks = res.tasks,
@@ -254,6 +325,8 @@ class TickViewModel(application: Application) : AndroidViewModel(application) {
                     rulesText = res.rulesText,
                     activeRules = rules,
                     notes = res.notes,
+                    activeSnoozes = snoozes,
+                    conflictSnapshots = conflicts,
                     backupCount = latestBaks,
                     permissionDiagnostics = diag,
                     activeNotePopupFilename = null,
@@ -306,6 +379,7 @@ class TickViewModel(application: Application) : AndroidViewModel(application) {
             }
             val mergedTasks = storageRepo.saveTasks(finalTasks)
             val latestBaks = storageRepo.getTodoBackupCount()
+            val conflicts = storageRepo.listConflictSnapshots()
             val rules = stateSnap.activeRules
             scheduler.syncTaskSchedules(
                 tasks = mergedTasks,
@@ -317,9 +391,12 @@ class TickViewModel(application: Application) : AndroidViewModel(application) {
             )
             TickAsciiWidgetProvider.refreshAllWidgets(appContext)
             val diag = scheduler.getPermissionDiagnostics()
+            val snoozes = scheduler.getActiveSnoozes()
             _uiState.update { current ->
                 current.copy(
                     tasks = if (mergedTasks != current.tasks) mergedTasks else current.tasks,
+                    activeSnoozes = snoozes,
+                    conflictSnapshots = conflicts,
                     backupCount = latestBaks,
                     permissionDiagnostics = diag
                 )
@@ -376,7 +453,73 @@ class TickViewModel(application: Application) : AndroidViewModel(application) {
             return
         }
 
-        var newTask = TodoParser.parseLine(res.formattedTodoLine, snap.tasks.size + 1)
+        val previousTasks = snap.tasks
+        val (newTask, chosenSpec) = buildTaskFromParseResult(res, snap)
+        learnRuleFromSavedTask(newTask, snap.dismissedInferredTags)
+        val updatedList = snap.tasks + newTask
+        persistAndSchedule(
+            updatedTasks = updatedList,
+            exactDelayMillisForLastTask = res.exactOffsetMillis,
+            lastTaskRawSpec = chosenSpec,
+            syncLastToCalendar = true
+        )
+        _uiState.update {
+            it.copy(
+                smartInput = "",
+                addTaskPriority = null,
+                disabledSpans = emptySet(),
+                dismissedInferredTags = emptySet(),
+                sessionAddedCount = if (keepOpen) it.sessionAddedCount + 1 else 0,
+                showAddTaskPopup = keepOpen
+            )
+        }
+        if (!keepOpen) {
+            showStatus("[+ Added] ${newTask.description}", UndoSnapshot(tasks = previousTasks))
+        }
+    }
+
+    /**
+     * Batch multi-line capture: parses every non-blank line through `SmartAddParser`
+     * (stripping pasted bullet prefixes like `- `, `* `, `• `, `1. `) in a single atomic save.
+     */
+    fun submitBatchSmartAdd(rawMultiline: String, now: LocalDateTime) {
+        val snap = _uiState.value
+        val lines = rawMultiline.lines()
+            .map { it.trim().replace(Regex("^(?:[-*•]|\\d+[.)]|\\[[ xX]\\])\\s+"), "").trim() }
+            .filter { it.isNotEmpty() }
+        if (lines.isEmpty()) return
+
+        val previousTasks = snap.tasks
+        val addedTasks = mutableListOf<TodoTask>()
+        for ((offset, line) in lines.withIndex()) {
+            val parsed = SmartAddParser.parse(line, now, snap.activeRules)
+            if (!parsed.isNoteCapture) {
+                val (task, _) = buildTaskFromParseResult(parsed, snap.copy(tasks = snap.tasks + addedTasks), offset)
+                addedTasks.add(task)
+            }
+        }
+        if (addedTasks.isEmpty()) return
+
+        persistAndSchedule(snap.tasks + addedTasks)
+        _uiState.update {
+            it.copy(
+                smartInput = "",
+                addTaskPriority = null,
+                disabledSpans = emptySet(),
+                dismissedInferredTags = emptySet(),
+                sessionAddedCount = 0,
+                showAddTaskPopup = false
+            )
+        }
+        showStatus("[+ Batch] Added ${addedTasks.size} task(s)", UndoSnapshot(tasks = previousTasks))
+    }
+
+    private fun buildTaskFromParseResult(
+        res: SmartAddParseResult,
+        snap: TickUiState,
+        extraIndexOffset: Int = 0
+    ): Pair<TodoTask, String> {
+        var newTask = TodoParser.parseLine(res.formattedTodoLine, snap.tasks.size + 1 + extraIndexOffset)
         if (snap.dismissedInferredTags.isNotEmpty()) {
             val filteredTokens = newTask.bodyTokens.filterNot { tok ->
                 when (tok) {
@@ -399,24 +542,7 @@ class TickViewModel(application: Application) : AndroidViewModel(application) {
             }
             fallback
         }
-        learnRuleFromSavedTask(newTask, snap.dismissedInferredTags)
-        val updatedList = snap.tasks + newTask
-        persistAndSchedule(
-            updatedTasks = updatedList,
-            exactDelayMillisForLastTask = res.exactOffsetMillis,
-            lastTaskRawSpec = chosenSpec,
-            syncLastToCalendar = true
-        )
-        _uiState.update {
-            it.copy(
-                smartInput = "",
-                addTaskPriority = null,
-                disabledSpans = emptySet(),
-                dismissedInferredTags = emptySet(),
-                sessionAddedCount = if (keepOpen) it.sessionAddedCount + 1 else 0,
-                showAddTaskPopup = keepOpen
-            )
-        }
+        return newTask to chosenSpec
     }
 
     fun bumpTaskDueDateByOneDay(task: TodoTask) {
@@ -427,6 +553,89 @@ class TickViewModel(application: Application) : AndroidViewModel(application) {
         val bumped = TodoParser.withUpdatedTag(task, "due", nextDue.toString())
         persistAndSchedule(currentList.map { if (it.lineNumber == task.lineNumber) bumped else it })
         showStatus("[+1d] ${task.description} -> $nextDue", UndoSnapshot(tasks = currentList))
+    }
+
+    /**
+     * 1-tap morning overdue triage: reschedules all overdue open tasks to today in one atomic save.
+     */
+    fun rescheduleAllOverdueToToday(now: LocalDateTime = LocalDateTime.now()) {
+        val currentList = _uiState.value.tasks
+        val today = now.toLocalDate()
+        var movedCount = 0
+        val updated = currentList.map { task ->
+            val d = task.dueDate
+            val isOverdue = !task.isBlankOrComment && !task.isCompleted && d != null && (
+                d.isBefore(today) ||
+                    (d == today && task.dueTime != null && LocalDateTime.of(d, task.dueTime!!).isBefore(now))
+                )
+            if (isOverdue) {
+                movedCount++
+                var res = TodoParser.withUpdatedTag(task, "due", today.toString())
+                if (d == today && task.dueTime != null) {
+                    // Push past same-day overdue time to +1h so it leaves the Overdue bucket cleanly
+                    val bumpedTime = now.plusHours(1).withMinute(0).toLocalTime()
+                    res = TodoParser.withUpdatedTag(res, "duetime", "%02d:%02d".format(bumpedTime.hour, bumpedTime.minute))
+                }
+                res
+            } else {
+                task
+            }
+        }
+        if (movedCount == 0) return
+        persistAndSchedule(updated)
+        showStatus("[-> Today] Moved $movedCount overdue task(s)", UndoSnapshot(tasks = currentList))
+    }
+
+    fun snoozeTaskByPreset(task: TodoTask, preset: String = "1h") {
+        val rules = _uiState.value.activeRules
+        val rawSpec = task.reminderSpecs.firstOrNull() ?: _uiState.value.settings.defaultTimedReminder
+        val parsedSpec = ReminderSpec.parse(rawSpec)
+        val maxAllowed = parsedSpec?.maxSnoozes ?: rules.maxSnoozes
+        val targetZdt = ReminderScheduleCalculator.computeSnoozeTarget(ZonedDateTime.now(), preset, rules.morningTime)
+        val targetEpochMs = targetZdt.toInstant().toEpochMilli()
+        val typeCode = parsedSpec?.type?.code ?: "n"
+
+        persistIoScope.launch {
+            val snoozeStore = scheduler.getSnoozeStateStore()
+            val allowed = snoozeStore.recordSnooze(task.stableId, rawSpec, targetEpochMs, maxAllowed)
+            if (!allowed) {
+                withContext(Dispatchers.Main) { showStatus("[!] Max snoozes reached ($maxAllowed)") }
+                return@launch
+            }
+            scheduler.scheduleRaw(
+                reminderId = "${task.stableId}|$rawSpec",
+                taskStableId = task.stableId,
+                rawSpec = rawSpec,
+                taskDescription = task.description,
+                typeCode = typeCode,
+                triggerEpochMs = targetEpochMs
+            )
+            val freshSnoozes = scheduler.getActiveSnoozes()
+            _uiState.update { it.copy(activeSnoozes = freshSnoozes) }
+            val fmtTime = targetZdt.format(DateTimeFormatter.ofPattern("HH:mm"))
+            withContext(Dispatchers.Main) {
+                showStatus("[zZ Snooze] ${task.description} -> $fmtTime")
+            }
+        }
+    }
+
+    fun cancelSnoozeForTask(task: TodoTask) {
+        persistIoScope.launch {
+            scheduler.clearSnoozeForTask(task.stableId)
+            val snap = _uiState.value
+            scheduler.syncTaskSchedules(
+                tasks = snap.tasks,
+                now = ZonedDateTime.now(),
+                notes = snap.notes,
+                defaultMorningTime = snap.activeRules.morningTime,
+                defaultMaxSnoozes = snap.activeRules.maxSnoozes
+            )
+            val freshSnoozes = scheduler.getActiveSnoozes()
+            _uiState.update { it.copy(activeSnoozes = freshSnoozes) }
+            withContext(Dispatchers.Main) {
+                showStatus("[zZ Cleared] ${task.description}")
+            }
+        }
     }
 
     fun setTaskPriority(task: TodoTask, newPri: Char?) {
@@ -458,6 +667,9 @@ class TickViewModel(application: Application) : AndroidViewModel(application) {
         } + listOfNotNull(
             updated.second?.copy(lineNumber = currentList.size + 1)
         )
+        if (!task.isCompleted) {
+            persistIoScope.launch { scheduler.clearSnoozeForTask(task.stableId) }
+        }
         persistAndSchedule(nextList)
         val msg = if (task.isCompleted) "[< Reopen] ${task.description}" else "[x Done] ${task.description}"
         showStatus(msg, UndoSnapshot(tasks = currentList))
@@ -516,8 +728,23 @@ class TickViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun performUndo() {
-        val snap = _uiState.value.undoSnapshot ?: return
-        clearStatus()
+        val stack = _uiState.value.undoStack
+        if (stack.isEmpty()) return
+        val snap = stack.last()
+        val remainingStack = stack.dropLast(1)
+        bannerDismissJob?.cancel()
+        _uiState.update {
+            it.copy(
+                undoStack = remainingStack,
+                statusBanner = if (remainingStack.isNotEmpty()) "[< Undone] (${remainingStack.size} more)" else "[< Undone]",
+                showBannerUndo = remainingStack.isNotEmpty()
+            )
+        }
+        bannerDismissJob = viewModelScope.launch {
+            delay(3500L)
+            _uiState.update { it.copy(statusBanner = null, showBannerUndo = false) }
+        }
+
         if (snap.doneLines != null) {
             val restoredDone = snap.doneLines
             _uiState.update { it.copy(doneLines = restoredDone) }
@@ -563,6 +790,26 @@ class TickViewModel(application: Application) : AndroidViewModel(application) {
                     showStatus("[< Backup] No backup snapshots available")
                     onResult(false)
                 }
+            }
+        }
+    }
+
+    fun openConflictViewer(snapshot: ConflictSnapshot) {
+        _uiState.update { it.copy(viewingConflict = snapshot) }
+    }
+
+    fun closeConflictViewer() {
+        _uiState.update { it.copy(viewingConflict = null) }
+    }
+
+    fun resolveConflict(filename: String) {
+        _uiState.update { it.copy(viewingConflict = null) }
+        persistIoScope.launch {
+            storageRepo.resolveConflictSnapshot(filename)
+            val remaining = storageRepo.listConflictSnapshots()
+            _uiState.update { it.copy(conflictSnapshots = remaining) }
+            withContext(Dispatchers.Main) {
+                showStatus("[x Conflict] Resolved $filename")
             }
         }
     }
@@ -674,6 +921,8 @@ class TickViewModel(application: Application) : AndroidViewModel(application) {
                 typeCode = typeCode,
                 triggerEpochMs = targetEpochMs
             )
+            val freshSnoozes = scheduler.getActiveSnoozes()
+            _uiState.update { it.copy(activeSnoozes = freshSnoozes) }
             val fmtTime = targetZdt.format(DateTimeFormatter.ofPattern("HH:mm"))
             withContext(Dispatchers.Main) {
                 showStatus("[zZ Snooze] Until $fmtTime")
@@ -723,7 +972,7 @@ class TickViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     // =========================================================================
-    // Notes Operations (preserving `<!-- tick: rem:... -->` headers)
+    // Notes Operations (preserving `.txt`/`.md` & `rem:` headers + Promote to Task)
     // =========================================================================
 
     private fun resyncNoteReminders(updatedNotes: List<NoteFile>) {
@@ -743,16 +992,19 @@ class TickViewModel(application: Application) : AndroidViewModel(application) {
                 activeNotePopupFilename = note.filename,
                 noteDraftName = note.filename,
                 noteDraftText = note.bodyContent,
+                noteDraftReminders = note.reminderSpecs,
                 noteEditMode = startInEditMode
             )
         }
     }
 
     fun openLinkedNoteByName(rawNoteRef: String) {
-        val normalized = NotesRepository.toHumanReadableFilename(rawNoteRef, ".md")
+        val defaultExt = if (rawNoteRef.endsWith(".txt", ignoreCase = true)) ".txt" else ".md"
+        val normalized = NotesRepository.toHumanReadableFilename(rawNoteRef, defaultExt)
         val target = _uiState.value.notes.firstOrNull {
             it.filename.equals(rawNoteRef, ignoreCase = true) ||
-                it.filename.equals(normalized, ignoreCase = true)
+                it.filename.equals(normalized, ignoreCase = true) ||
+                it.filename.substringBeforeLast('.').equals(rawNoteRef.substringBeforeLast('.'), ignoreCase = true)
         }
         if (target != null) {
             openNoteInPopup(target, startInEditMode = false)
@@ -762,6 +1014,7 @@ class TickViewModel(application: Application) : AndroidViewModel(application) {
                     activeNotePopupFilename = NEW_NOTE_SENTINEL,
                     noteDraftName = normalized,
                     noteDraftText = "# ${normalized.substringBeforeLast('.')}\n\n",
+                    noteDraftReminders = emptyList(),
                     noteEditMode = true
                 )
             }
@@ -774,9 +1027,14 @@ class TickViewModel(application: Application) : AndroidViewModel(application) {
                 activeNotePopupFilename = NEW_NOTE_SENTINEL,
                 noteDraftName = "",
                 noteDraftText = "",
+                noteDraftReminders = emptyList(),
                 noteEditMode = true
             )
         }
+    }
+
+    fun updateNoteDraftReminders(reminders: List<String>) {
+        _uiState.update { it.copy(noteDraftReminders = reminders) }
     }
 
     fun commitNoteDraftAndClose(closePopup: Boolean = true) {
@@ -803,8 +1061,10 @@ class TickViewModel(application: Application) : AndroidViewModel(application) {
                     ?: "note-${snap.notes.size + 1}"
             }
         }
-        val safeTargetName = NotesRepository.toHumanReadableFilename(derivedNameSource, ".md")
+        val defaultExt = if (currentOrigin.endsWith(".txt", ignoreCase = true)) ".txt" else ".md"
+        val safeTargetName = NotesRepository.toHumanReadableFilename(derivedNameSource, defaultExt)
         val bodyToSave = snap.noteDraftText
+        val remindersToSave = snap.noteDraftReminders
 
         if (closePopup) {
             _uiState.update { it.copy(noteEditMode = false, activeNotePopupFilename = null) }
@@ -822,6 +1082,7 @@ class TickViewModel(application: Application) : AndroidViewModel(application) {
             val saved = storageRepo.saveNoteBody(
                 filename = safeTargetName,
                 bodyContent = bodyToSave,
+                reminderSpecs = remindersToSave,
                 previousFilename = currentOrigin.takeIf { it != NEW_NOTE_SENTINEL }
             )
             resyncNoteReminders(saved)
@@ -848,10 +1109,30 @@ class TickViewModel(application: Application) : AndroidViewModel(application) {
         val origin = snap.activeNotePopupFilename
         if (origin != null && origin != NEW_NOTE_SENTINEL) {
             persistIoScope.launch {
-                val saved = storageRepo.saveNoteBody(filename = origin, bodyContent = toggled)
+                val saved = storageRepo.saveNoteBody(
+                    filename = origin,
+                    bodyContent = toggled,
+                    reminderSpecs = snap.noteDraftReminders
+                )
                 _uiState.update { it.copy(notes = saved) }
             }
         }
+    }
+
+    /**
+     * Promotes a Markdown checklist item (`- [ ] ...`) into a `todo.txt` task
+     * with `note:<filename>` backlink automatically attached.
+     */
+    fun promoteNoteItemToTask(noteFilename: String, rawItemText: String) {
+        val cleanText = rawItemText.trim()
+        if (cleanText.isEmpty()) return
+        val snap = _uiState.value
+        val previousTasks = snap.tasks
+        val parsed = SmartAddParser.parse(cleanText, LocalDateTime.now(), snap.activeRules)
+        var newTask = TodoParser.parseLine(parsed.formattedTodoLine, snap.tasks.size + 1)
+        newTask = TodoParser.withUpdatedTag(newTask, "note", noteFilename)
+        persistAndSchedule(snap.tasks + newTask)
+        showStatus("[+ Task] Promoted from $noteFilename", UndoSnapshot(tasks = previousTasks))
     }
 
     fun deleteActiveNote() {
@@ -878,14 +1159,17 @@ class TickViewModel(application: Application) : AndroidViewModel(application) {
         if (snap.noteDraftName.isBlank() && snap.noteDraftText.isBlank()) return
         val draftName = snap.noteDraftName
         val draftText = snap.noteDraftText
+        val draftReminders = snap.noteDraftReminders
         persistIoScope.launch {
+            val defaultExt = if (originNote.endsWith(".txt", ignoreCase = true)) ".txt" else ".md"
             val targetName = NotesRepository.toHumanReadableFilename(
                 draftName.ifBlank { if (originNote != NEW_NOTE_SENTINEL) originNote else "note" },
-                ".md"
+                defaultExt
             )
             val saved = storageRepo.saveNoteBody(
                 filename = targetName,
                 bodyContent = draftText,
+                reminderSpecs = draftReminders,
                 previousFilename = originNote.takeIf { it != NEW_NOTE_SENTINEL }
             )
             _uiState.update { it.copy(notes = saved) }
@@ -918,7 +1202,10 @@ class TickViewModel(application: Application) : AndroidViewModel(application) {
             _uiState.update { it.copy(rulesText = updatedRules, rawEditorKind = null) }
             scheduleRulesRecompute()
             showStatus("[~ Rules] Saved tick.rules.txt")
-            persistIoScope.launch { storageRepo.saveRulesText(updatedRules) }
+            persistIoScope.launch {
+                storageRepo.saveRulesText(updatedRules)
+                syncDailyDigestAndMidnight(_uiState.value.settings, RulesEngine.parse(updatedRules))
+            }
         } else {
             val previousTasks = snap.tasks
             val reparsed = TodoParser.parseFile(snap.rawEditorDraft)
@@ -989,10 +1276,15 @@ class TickViewModel(application: Application) : AndroidViewModel(application) {
     fun closeModalsForTabSwitch() = _uiState.update {
         it.copy(
             statusBanner = null,
-            undoSnapshot = null,
+            showBannerUndo = false,
             editingTask = null,
             showAddTaskPopup = false,
-            activeNotePopupFilename = null
+            activeNotePopupFilename = null,
+            viewingConflict = null
         )
+    }
+
+    companion object {
+        private const val MAX_UNDO_STACK = 10
     }
 }

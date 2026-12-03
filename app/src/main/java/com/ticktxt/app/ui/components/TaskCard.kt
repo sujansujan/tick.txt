@@ -35,11 +35,15 @@ import com.ticktxt.app.ui.ascii.AsciiBoxActionRow
 import com.ticktxt.app.ui.ascii.AsciiHorizontalBorder
 import com.ticktxt.app.ui.ascii.AsciiTitledTopBorder
 import com.ticktxt.app.ui.ascii.PlainTextSportsAscii
+import com.ticktxt.app.ui.ascii.buildSearchHighlightedString
 import com.ticktxt.app.ui.ascii.rememberTickHaptics
 import com.ticktxt.app.ui.theme.LocalTickFontFamily
 import com.ticktxt.app.ui.theme.LocalTickPalette
+import java.time.Instant
 import java.time.LocalDateTime
 import java.time.LocalTime
+import java.time.ZoneId
+import java.time.format.DateTimeFormatter
 
 @OptIn(ExperimentalLayoutApi::class, ExperimentalFoundationApi::class)
 @Composable
@@ -49,6 +53,8 @@ fun UsableTaskCard(
     fontSizeSp: Int = 15,
     isCompletingFlash: Boolean = false,
     isTriageExpanded: Boolean = false,
+    snoozedUntilEpochMs: Long? = null,
+    searchQuery: String = "",
     onToggleDone: () -> Unit,
     onTapTask: () -> Unit,
     onLongPressTask: () -> Unit = {},
@@ -56,7 +62,8 @@ fun UsableTaskCard(
     onQuickSetPriority: (Char?) -> Unit = {},
     onQuickCopy: () -> Unit = {},
     onQuickDelete: () -> Unit = {},
-    onOpenLinkedNote: (String) -> Unit = {}
+    onOpenLinkedNote: (String) -> Unit = {},
+    onCancelSnooze: () -> Unit = {}
 ) {
     val palette = LocalTickPalette.current
     val appFont = LocalTickFontFamily.current
@@ -111,6 +118,12 @@ fun UsableTaskCard(
     val extraProjects = task.projects.drop(1)
     val extraContexts = task.contexts.drop(1)
     val customTags = task.customKeyValues
+    val snoozeLabel = remember(snoozedUntilEpochMs) {
+        snoozedUntilEpochMs?.let { epoch ->
+            val zdt = Instant.ofEpochMilli(epoch).atZone(ZoneId.systemDefault())
+            zdt.format(DateTimeFormatter.ofPattern("HH:mm"))
+        }
+    }
     val hasMetaSubRow = !visuallyCompleted && (
         extraProjects.isNotEmpty() ||
             extraContexts.isNotEmpty() ||
@@ -118,7 +131,8 @@ fun UsableTaskCard(
             task.reminderSpecs.isNotEmpty() ||
             task.linkedNotes.isNotEmpty() ||
             task.thresholdDate != null ||
-            customTags.isNotEmpty()
+            customTags.isNotEmpty() ||
+            snoozeLabel != null
         )
 
     var titleLineCount by remember(task.rawLine, fontSizeSp) { mutableIntStateOf(1) }
@@ -215,16 +229,26 @@ fun UsableTaskCard(
                         .padding(top = 4.dp, bottom = 6.dp)
                 )
             }
+            val titleBaseColor = when {
+                isCompletingFlash -> palette.reminder
+                task.isCompleted -> palette.fgMuted
+                else -> palette.fg
+            }
+            val titleDisplayText = task.description.ifEmpty { task.rawLine }
+            val titleAnnotated = remember(titleDisplayText, searchQuery, titleBaseColor, palette, visuallyCompleted) {
+                buildSearchHighlightedString(
+                    text = titleDisplayText,
+                    query = searchQuery,
+                    baseColor = titleBaseColor,
+                    highlightBg = palette.priorityC,
+                    highlightFg = palette.bg,
+                    boldBase = !visuallyCompleted
+                )
+            }
             Text(
-                text = task.description.ifEmpty { task.rawLine },
-                color = when {
-                    isCompletingFlash -> palette.reminder
-                    task.isCompleted -> palette.fgMuted
-                    else -> palette.fg
-                },
+                text = titleAnnotated,
                 fontSize = fontSizeSp.sp,
                 lineHeight = titleLineHeight,
-                fontWeight = if (visuallyCompleted) FontWeight.Normal else FontWeight.Bold,
                 fontFamily = appFont,
                 textDecoration = if (visuallyCompleted) TextDecoration.LineThrough else TextDecoration.None,
                 maxLines = 2,
@@ -307,6 +331,22 @@ fun UsableTaskCard(
                             fontSize = metaSp.sp,
                             fontFamily = monoFont,
                             maxLines = 1
+                        )
+                    }
+                    if (snoozeLabel != null) {
+                        Text(
+                            text = "[zZ $snoozeLabel x]",
+                            color = palette.priorityB,
+                            fontWeight = FontWeight.Bold,
+                            fontSize = metaSp.sp,
+                            fontFamily = monoFont,
+                            maxLines = 1,
+                            modifier = Modifier
+                                .clickable {
+                                    haptics.tap()
+                                    onCancelSnooze()
+                                }
+                                .padding(vertical = 2.dp)
                         )
                     }
                     task.reminderSpecs.firstOrNull()?.let { rem ->

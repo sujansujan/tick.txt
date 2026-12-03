@@ -73,6 +73,8 @@
                 <action android:name="com.ticktxt.app.ACTION_SNOOZE_REMINDER" />
                 <action android:name="com.ticktxt.app.ACTION_DISMISS_REMINDER" />
                 <action android:name="com.ticktxt.app.ACTION_MARK_DONE" />
+                <action android:name="com.ticktxt.app.ACTION_DAILY_DIGEST" />
+                <action android:name="com.ticktxt.app.ACTION_MIDNIGHT_ROLLOVER" />
             </intent-filter>
         </receiver>
 
@@ -93,6 +95,7 @@
             <intent-filter>
                 <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
                 <action android:name="com.ticktxt.app.ACTION_REFRESH_WIDGET" />
+                <action android:name="com.ticktxt.app.ACTION_WIDGET_TOGGLE_DONE" />
             </intent-filter>
             <meta-data
                 android:name="android.appwidget.provider"

@@ -59,6 +59,25 @@ class SnoozeStateStore(private val stateFile: File) {
     fun getState(taskStableId: String, rawRemSpec: String): ReminderRuntimeState? =
         entries["$taskStableId|$rawRemSpec"]
 
+    /**
+     * Returns a map of `taskStableId -> earliest active snooze epochMs` for tasks whose
+     * reminder is currently snoozed into the future.
+     */
+    @Synchronized
+    fun getActiveSnoozes(nowEpochMs: Long = System.currentTimeMillis()): Map<String, Long> {
+        val active = HashMap<String, Long>()
+        for (state in entries.values) {
+            val until = state.snoozedUntilEpochMs ?: continue
+            if (!state.acknowledged && until > nowEpochMs) {
+                val existing = active[state.taskStableId]
+                if (existing == null || until < existing) {
+                    active[state.taskStableId] = until
+                }
+            }
+        }
+        return active
+    }
+
     @Synchronized
     fun recordSnooze(
         taskStableId: String,

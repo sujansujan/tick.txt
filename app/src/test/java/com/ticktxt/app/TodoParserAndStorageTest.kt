@@ -135,5 +135,14 @@ class TodoParserAndStorageTest {
         val saved = notesRepo.saveNote("spec.md", "# Spec\n- [ ] Item", listOf("2026-11-10@09:00/n"))
         assertEquals(listOf("2026-11-10@09:00/n"), saved.reminderSpecs)
         assertTrue(saved.rawContent.startsWith("<!-- tick: rem:2026-11-10@09:00/n -->"))
+        assertTrue(saved.isMarkdown)
+
+        val savedTxt = notesRepo.saveNote("scratch.txt", "plain text line", listOf("2026-11-11@08:00/n"))
+        assertEquals("scratch.txt", savedTxt.filename)
+        assertFalse(savedTxt.isMarkdown)
+        assertTrue(savedTxt.rawContent.startsWith("@tick rem:2026-11-11@08:00/n"))
+        val listed = notesRepo.listNotes()
+        assertEquals(2, listed.size)
+        assertTrue(listed.any { it.filename == "scratch.txt" && !it.isMarkdown })
     }
 }

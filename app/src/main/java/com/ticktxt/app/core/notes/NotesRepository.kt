@@ -17,11 +17,12 @@ data class NoteFile(
 )
 
 /**
- * Manages Markdown-only (`.md`) notes in `notes/`.
+ * Manages Markdown (`.md`) and plain-text (`.txt`) notes in `notes/`.
  *
- * Metadata convention (100% plain-text Markdown friendly):
- * - Optional first-line HTML comment: `<!-- tick: rem:2026-11-03@09:00/n -->`
- * - Automatically migrates any legacy `.txt` note in `notes/` to `.md`.
+ * Metadata convention (100% plain-text friendly):
+ * - `.md` files: optional line-1 HTML comment `<!-- tick: rem:2026-11-03@09:00/n -->`
+ * - `.txt` files: optional line-1 directive `@tick rem:2026-11-03@09:00/n`
+ * - Existing `.txt` notes are preserved untouched as plain text (never auto-converted).
  */
 class NotesRepository(private val notesDir: File) {
 
@@ -30,20 +31,8 @@ class NotesRepository(private val notesDir: File) {
     }
 
     fun listNotes(): List<NoteFile> {
-        notesDir.listFiles { f -> f.isFile && f.name.endsWith(".txt", ignoreCase = true) }?.forEach { legacyTxt ->
-            runCatching {
-                val mdName = toHumanReadableFilename(legacyTxt.nameWithoutExtension, ".md")
-                val mdTarget = File(notesDir, mdName)
-                if (!mdTarget.exists()) {
-                    val content = legacyTxt.readText(Charsets.UTF_8)
-                    AtomicFileWriter.writeAtomically(mdTarget, content)
-                }
-                legacyTxt.delete()
-            }
-        }
-
         val files = notesDir.listFiles { f ->
-            f.isFile && f.name.endsWith(".md", ignoreCase = true)
+            f.isFile && (f.name.endsWith(".md", ignoreCase = true) || f.name.endsWith(".txt", ignoreCase = true))
         } ?: return emptyList()
 
         return files.map { parseNoteFile(it) }.sortedBy { it.filename.lowercase() }
@@ -60,10 +49,15 @@ class NotesRepository(private val notesDir: File) {
         reminderSpecs: List<String> = emptyList()
     ): NoteFile {
         val safeName = toHumanReadableFilename(filename, ".md")
+        val isMd = safeName.endsWith(".md", ignoreCase = true)
         val fullContent = buildString {
             if (reminderSpecs.isNotEmpty()) {
                 val remTags = reminderSpecs.joinToString(" ") { "rem:$it" }
-                appendLine("<!-- tick: $remTags -->")
+                if (isMd) {
+                    appendLine("<!-- tick: $remTags -->")
+                } else {
+                    appendLine("@tick $remTags")
+                }
             }
             append(bodyContent.trimEnd())
             appendLine()
@@ -85,7 +79,8 @@ class NotesRepository(private val notesDir: File) {
         private val REM_TOKEN_REGEX = Regex("(?<=^|\\s)rem:([^\\s]+)")
 
         fun parseNoteContent(filename: String, raw: String, lastModifiedMs: Long = 0L): NoteFile {
-            val safeMdName = toHumanReadableFilename(filename, ".md")
+            val safeName = toHumanReadableFilename(filename, ".md")
+            val isMd = safeName.endsWith(".md", ignoreCase = true)
             val lines = raw.lines()
             val firstLine = lines.firstOrNull()?.trim() ?: ""
 
@@ -117,11 +112,11 @@ class NotesRepository(private val notesDir: File) {
                 ?.removePrefix("-")
                 ?.trim()
                 ?.takeIf { it.isNotEmpty() }
-                ?: safeMdName.substringBeforeLast('.')
+                ?: safeName.substringBeforeLast('.')
 
             return NoteFile(
-                filename = safeMdName,
-                isMarkdown = true,
+                filename = safeName,
+                isMarkdown = isMd,
                 title = firstHeading,
                 rawContent = raw,
                 bodyContent = body,
@@ -131,15 +126,20 @@ class NotesRepository(private val notesDir: File) {
             )
         }
 
-        fun toHumanReadableFilename(input: String, @Suppress("UNUSED_PARAMETER") defaultExt: String = ".md"): String {
+        fun toHumanReadableFilename(input: String, defaultExt: String = ".md"): String {
             val trimmed = input.trim()
+            val ext = when {
+                trimmed.endsWith(".txt", ignoreCase = true) -> ".txt"
+                trimmed.endsWith(".md", ignoreCase = true) -> ".md"
+                else -> defaultExt
+            }
             val hasExt = trimmed.endsWith(".md", ignoreCase = true) || trimmed.endsWith(".txt", ignoreCase = true)
             val base = if (hasExt) trimmed.substringBeforeLast('.') else trimmed
             val slug = base.lowercase()
                 .replace(Regex("[^a-z0-9]+"), "-")
                 .trim('-')
                 .ifEmpty { "note" }
-            return "$slug.md"
+            return "$slug$ext"
         }
     }
 }

@@ -6,10 +6,12 @@ import android.content.Intent
 import android.os.UserManager
 import com.ticktxt.app.core.nlp.RulesEngine
 import com.ticktxt.app.core.storage.TickStorageRepository
+import com.ticktxt.app.core.todotxt.TodoParser
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.launch
+import java.time.LocalTime
 import java.time.ZonedDateTime
 
 /**
@@ -53,14 +55,26 @@ object AlarmResyncWorker {
             val repo = TickStorageRepository(context)
             val loaded = repo.loadAllFromSafFolder()
             val rules = RulesEngine.parse(loaded.rulesText)
-            ReminderScheduler(context).syncTaskSchedules(
+            val settings = repo.loadSettings()
+            val scheduler = ReminderScheduler(context)
+            val now = ZonedDateTime.now()
+            scheduler.syncTaskSchedules(
                 tasks = loaded.tasks,
-                now = ZonedDateTime.now(),
+                now = now,
                 forceAll = true,
                 notes = loaded.notes,
                 defaultMorningTime = rules.morningTime,
                 defaultMaxSnoozes = rules.maxSnoozes
             )
+            val digestTime = rules.dailyDigestTime
+                ?: TodoParser.parseTimeOrNull(settings.dailyDigestTime)
+                ?: LocalTime.of(8, 30)
+            scheduler.scheduleDailyDigest(
+                enabled = settings.dailyDigestEnabled || rules.dailyDigestTime != null,
+                time = digestTime,
+                now = now
+            )
+            scheduler.scheduleMidnightRollover(now)
         }
     }
 }

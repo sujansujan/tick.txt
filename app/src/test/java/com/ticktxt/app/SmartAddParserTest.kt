@@ -273,5 +273,8 @@ class SmartAddParserTest {
         val secs = SmartAddParser.parse("check tea in 30 seconds", morningAnchor, rules)
         assertEquals(30_000L, secs.exactOffsetMillis)
         assertEquals(LocalTime.of(10, 0), secs.dueTime)
+
+        val customRules = RulesEngine.parse("[defaults]\ndaily_digest = 07:45\n")
+        assertEquals(LocalTime.of(7, 45), customRules.dailyDigestTime)
     }
 }

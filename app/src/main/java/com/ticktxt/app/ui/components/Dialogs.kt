@@ -42,6 +42,7 @@ import com.ticktxt.app.core.nlp.RecognizedSpan
 import com.ticktxt.app.core.nlp.SmartAddParseResult
 import com.ticktxt.app.core.nlp.SpanCategory
 import com.ticktxt.app.core.notes.NoteFile
+import com.ticktxt.app.core.storage.ConflictSnapshot
 import com.ticktxt.app.core.todotxt.TodoParser
 import com.ticktxt.app.core.todotxt.TodoTask
 import com.ticktxt.app.ui.ascii.AsciiBoxActionRow
@@ -111,12 +112,17 @@ fun NoteEditorDialog(
     noteEditMode: Boolean,
     noteDraftName: String,
     noteDraftText: String,
+    noteDraftReminders: List<String> = emptyList(),
     backlinkedTasks: List<TodoTask>,
     fontSizeSp: Int,
     onNoteDraftNameChange: (String) -> Unit,
     onNoteDraftTextChange: (String) -> Unit,
+    onUpdateReminders: (List<String>) -> Unit = {},
     onSetEditMode: (Boolean) -> Unit,
     onTogglePreviewCheckbox: (Int) -> Unit,
+    onPromoteChecklistItem: (String) -> Unit = {},
+    onOpenWikiNote: (String) -> Unit = {},
+    onOpenUrl: (String) -> Unit = {},
     onTapBacklinkedTask: (TodoTask) -> Unit,
     onCommitAndKeepOpen: () -> Unit,
     onCommitAndClose: () -> Unit,
@@ -124,12 +130,18 @@ fun NoteEditorDialog(
 ) {
     val palette = LocalTickPalette.current
     val monoFont = FontFamily.Monospace
+    val isPlainTxt = noteDraftName.trim().endsWith(".txt", ignoreCase = true) ||
+        (currentNote != null && !currentNote.isMarkdown && !noteDraftName.trim().endsWith(".md", ignoreCase = true))
     val displayLines = remember(noteDraftText, currentNote?.bodyContent, noteEditMode) {
         if (noteEditMode) noteDraftText.lines()
         else (currentNote?.bodyContent ?: noteDraftText).lines()
     }
-    val statsBadge = remember(displayLines) {
+    val hasChecklistLines = remember(displayLines, isPlainTxt) {
+        !isPlainTxt && displayLines.any { CHECKBOX_LINE_REGEX.matches(it) }
+    }
+    val statsBadge = remember(displayLines, isPlainTxt) {
         val nonEmpty = displayLines.count { it.isNotBlank() }
+        if (isPlainTxt) return@remember "${nonEmpty}L TXT"
         var checksTotal = 0
         var checksDone = 0
         for (l in displayLines) {
@@ -225,38 +237,72 @@ fun NoteEditorDialog(
             }
             AsciiHorizontalBorder(corner = "|")
 
-            AsciiBoxActionRow(
-                actions = listOf(
-                    Triple<String, Color, () -> Unit>("[+ # H1]", palette.project) {
-                        onSetEditMode(true)
-                        onNoteDraftTextChange(
-                            if (noteDraftText.endsWith("\n") || noteDraftText.isEmpty()) "${noteDraftText}# "
-                            else "$noteDraftText\n# "
-                        )
-                    },
-                    Triple<String, Color, () -> Unit>("[+ [ ]]", palette.reminder) {
-                        onSetEditMode(true)
-                        onNoteDraftTextChange(
-                            if (noteDraftText.endsWith("\n") || noteDraftText.isEmpty()) "${noteDraftText}- [ ] "
-                            else "$noteDraftText\n- [ ] "
-                        )
-                    },
-                    Triple<String, Color, () -> Unit>("[+ -]", palette.contextTag) {
-                        onSetEditMode(true)
-                        onNoteDraftTextChange(
-                            if (noteDraftText.endsWith("\n") || noteDraftText.isEmpty()) "${noteDraftText}- "
-                            else "$noteDraftText\n- "
-                        )
-                    },
-                    Triple<String, Color, () -> Unit>("[**B**]", palette.priorityB) {
-                        onSetEditMode(true)
-                        onNoteDraftTextChange("$noteDraftText **bold**")
-                    },
-                    Triple<String, Color, () -> Unit>("[`code`]", palette.fgMuted) {
-                        onSetEditMode(true)
-                        onNoteDraftTextChange("$noteDraftText `code`")
+            if (!isPlainTxt) {
+                AsciiBoxActionRow(
+                    actions = listOf(
+                        Triple<String, Color, () -> Unit>("[+ # H1]", palette.project) {
+                            onSetEditMode(true)
+                            onNoteDraftTextChange(
+                                if (noteDraftText.endsWith("\n") || noteDraftText.isEmpty()) "${noteDraftText}# "
+                                else "$noteDraftText\n# "
+                            )
+                        },
+                        Triple<String, Color, () -> Unit>("[+ [ ]]", palette.reminder) {
+                            onSetEditMode(true)
+                            onNoteDraftTextChange(
+                                if (noteDraftText.endsWith("\n") || noteDraftText.isEmpty()) "${noteDraftText}- [ ] "
+                                else "$noteDraftText\n- [ ] "
+                            )
+                        },
+                        Triple<String, Color, () -> Unit>("[+ -]", palette.contextTag) {
+                            onSetEditMode(true)
+                            onNoteDraftTextChange(
+                                if (noteDraftText.endsWith("\n") || noteDraftText.isEmpty()) "${noteDraftText}- "
+                                else "$noteDraftText\n- "
+                            )
+                        },
+                        Triple<String, Color, () -> Unit>("[**B**]", palette.priorityB) {
+                            onSetEditMode(true)
+                            onNoteDraftTextChange("$noteDraftText **bold**")
+                        },
+                        Triple<String, Color, () -> Unit>("[`code`]", palette.fgMuted) {
+                            onSetEditMode(true)
+                            onNoteDraftTextChange("$noteDraftText `code`")
+                        }
+                    ),
+                    fontSizeSp = (fontSizeSp - 2).coerceAtLeast(11)
+                )
+                AsciiHorizontalBorder(corner = "|")
+            }
+
+            // Note Reminder Strip (`<!-- tick: rem:... -->` or `@tick rem:...`)
+            val tomorrow9am = remember { "${LocalDate.now().plusDays(1)}@09:00/n" }
+            val inOneHourRem = remember {
+                val dt = LocalDateTime.now().plusHours(1)
+                "${dt.toLocalDate()}@${"%02d:%02d".format(dt.hour, dt.minute)}/n"
+            }
+            val tomorrow7amAlarm = remember { "${LocalDate.now().plusDays(1)}@07:00/a" }
+            AsciiBoxOptionRow(
+                label = "[! Rem]",
+                options = buildList {
+                    noteDraftReminders.forEach { r -> add("rm:$r" to "$r[x]") }
+                    add("add:$inOneHourRem" to "+1h")
+                    add("add:$tomorrow9am" to "+Tmrw 9a")
+                    add("add:$tomorrow7amAlarm" to "+Alarm 7a")
+                },
+                selectedValue = "",
+                onSelect = { cmd ->
+                    if (cmd.startsWith("rm:")) {
+                        val targetRem = cmd.removePrefix("rm:")
+                        onUpdateReminders(noteDraftReminders.filterNot { it == targetRem })
+                    } else if (cmd.startsWith("add:")) {
+                        val newRem = cmd.removePrefix("add:")
+                        if (newRem !in noteDraftReminders) {
+                            onUpdateReminders(noteDraftReminders + newRem)
+                        }
                     }
-                ),
+                },
+                activeColor = palette.reminder,
                 fontSizeSp = (fontSizeSp - 2).coerceAtLeast(11)
             )
             AsciiHorizontalBorder(corner = "|")
@@ -313,17 +359,29 @@ fun NoteEditorDialog(
                 Column(
                     modifier = Modifier
                         .fillMaxWidth()
-                        .heightIn(min = 120.dp, max = 320.dp)
+                        .heightIn(min = 120.dp, max = 300.dp)
                         .verticalScroll(rememberScrollState())
                 ) {
                     displayLines.forEachIndexed { idx, line ->
                         MarkdownFormattedRow(
                             rawLine = line,
                             fontSizeSp = fontSizeSp,
+                            isMarkdown = !isPlainTxt,
                             onTapCheckbox = { onTogglePreviewCheckbox(idx) },
-                            onTapLineToEdit = { onSetEditMode(true) }
+                            onTapLineToEdit = { onSetEditMode(true) },
+                            onLongPressCheckboxItem = { itemText -> onPromoteChecklistItem(itemText) },
+                            onOpenUrl = onOpenUrl,
+                            onOpenWikiNote = onOpenWikiNote
                         )
                     }
+                }
+                if (hasChecklistLines) {
+                    AsciiBoxBodyRow(
+                        text = "tip: long-press a checklist item to promote it to todo.txt",
+                        textColor = palette.fgMuted,
+                        fontSizeSp = (fontSizeSp - 3).coerceAtLeast(10),
+                        singleLine = true
+                    )
                 }
             }
 
@@ -572,6 +630,7 @@ fun EditTaskDialog(
     editingTaskDraft: String,
     showDueDateWheel: Boolean,
     quickTagChips: List<String>,
+    availableNoteNames: List<String> = emptyList(),
     defaultTimedReminder: String,
     currentNow: LocalDateTime,
     fontSizeSp: Int,
@@ -659,6 +718,7 @@ fun EditTaskDialog(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null
                     ) {}
+                    .verticalScroll(rememberScrollState())
                     .padding(10.dp)
             ) {
                 AsciiTitledTopBorder(
@@ -772,6 +832,87 @@ fun EditTaskDialog(
                 )
                 AsciiHorizontalBorder(corner = "|")
 
+                // Visual Reminder Strip (`rem:` presets + mode toggle)
+                val activeRemSpecs = parsedDraft.reminderSpecs
+                val activeRemMode = activeRemSpecs.firstOrNull()?.substringAfter("/", "n")?.take(1)?.ifEmpty { "n" } ?: "n"
+                AsciiBoxOptionRow(
+                    label = "[! Rem]",
+                    options = buildList {
+                        activeRemSpecs.forEach { spec -> add("rm:$spec" to "$spec[x]") }
+                        listOf("0m", "-15m", "-1h", "-1d").forEach { offset ->
+                            val candidate = "$offset/$activeRemMode"
+                            if (candidate !in activeRemSpecs) add("add:$candidate" to "+$offset")
+                        }
+                        add("mode" to "mode:/$activeRemMode")
+                    },
+                    selectedValue = "",
+                    onSelect = { cmd ->
+                        var updated = TodoParser.parseLine(editingTaskDraft, target.lineNumber)
+                        val cur = updated.reminderSpecs
+                        val nextRems = when {
+                            cmd.startsWith("rm:") -> cur.filterNot { it == cmd.removePrefix("rm:") }
+                            cmd.startsWith("add:") -> (cur + cmd.removePrefix("add:")).distinct()
+                            cmd == "mode" -> {
+                                val nextMode = when (activeRemMode) {
+                                    "n" -> "a"
+                                    "a" -> "s"
+                                    else -> "n"
+                                }
+                                if (cur.isEmpty()) listOf("0m/$nextMode")
+                                else cur.map { "${it.substringBefore("/")}/$nextMode" }
+                            }
+                            else -> cur
+                        }
+                        updated = TodoParser.withReplacedMultiTag(updated, "rem", nextRems)
+                        onDraftChange(TodoParser.serializeLine(updated))
+                    },
+                    activeColor = palette.reminder,
+                    fontSizeSp = (fontSizeSp - 2).coerceAtLeast(11)
+                )
+                AsciiHorizontalBorder(corner = "|")
+
+                // Visual Recurrence Strip (`rec:`)
+                val curRec = parsedDraft.recurrenceSpec ?: ""
+                AsciiBoxOptionRow(
+                    label = "[~ Rec]",
+                    options = listOf(
+                        "" to "None",
+                        "1d" to "1d",
+                        "1b" to "Wkdy",
+                        "1w" to "1w",
+                        "+1w" to "+1w",
+                        "1m" to "1m"
+                    ),
+                    selectedValue = curRec,
+                    onSelect = { recSpec ->
+                        var updated = TodoParser.parseLine(editingTaskDraft, target.lineNumber)
+                        updated = TodoParser.withUpdatedTag(updated, "rec", recSpec.ifEmpty { null })
+                        onDraftChange(TodoParser.serializeLine(updated))
+                    },
+                    activeColor = palette.contextTag,
+                    fontSizeSp = (fontSizeSp - 2).coerceAtLeast(11)
+                )
+
+                // 1-Tap Note Link Picker (`note:<file>`)
+                if (availableNoteNames.isNotEmpty()) {
+                    AsciiHorizontalBorder(corner = "|")
+                    val currentLinked = parsedDraft.linkedNotes.firstOrNull() ?: ""
+                    AsciiBoxOptionRow(
+                        label = "[/ Note]",
+                        options = availableNoteNames.take(6).map { it to it },
+                        selectedValue = currentLinked,
+                        onSelect = { chosenNote ->
+                            var updated = TodoParser.parseLine(editingTaskDraft, target.lineNumber)
+                            val nextVal = if (currentLinked.equals(chosenNote, ignoreCase = true)) null else chosenNote
+                            updated = TodoParser.withUpdatedTag(updated, "note", nextVal)
+                            onDraftChange(TodoParser.serializeLine(updated))
+                        },
+                        activeColor = palette.noteLink,
+                        fontSizeSp = (fontSizeSp - 2).coerceAtLeast(11)
+                    )
+                }
+                AsciiHorizontalBorder(corner = "|")
+
                 AsciiBoxActionRow(
                     actions = listOf(
                         Triple(if (isTargetGcalSynced) "[# Synced]" else "[# GCal]", palette.contextTag) {
@@ -810,12 +951,16 @@ fun AddTaskDialog(
     onSetShowDueDateWheel: (Boolean) -> Unit,
     onLaunchVoiceInput: () -> Unit = {},
     onSubmitAndContinue: () -> Unit = {},
+    onSubmitBatch: () -> Unit = {},
     onSubmit: () -> Unit,
     onDismiss: () -> Unit
 ) {
     val palette = LocalTickPalette.current
     val haptics = rememberTickHaptics()
     val monoFont = FontFamily.Monospace
+    val multiLineCount = remember(smartInput) {
+        smartInput.lines().count { it.trim().isNotEmpty() }
+    }
 
     val inlineHighlightTransform = remember(parsePreview?.recognizedSpans, palette) {
         SmartAddVisualTransformation(parsePreview?.recognizedSpans.orEmpty(), palette)
@@ -862,6 +1007,7 @@ fun AddTaskDialog(
                         interactionSource = remember { MutableInteractionSource() },
                         indication = null
                     ) {}
+                    .verticalScroll(rememberScrollState())
                     .padding(10.dp)
             ) {
                 AsciiTitledTopBorder(
@@ -901,9 +1047,10 @@ fun AddTaskDialog(
                         BasicTextField(
                             value = smartInput,
                             onValueChange = onSmartInputChange,
-                            singleLine = true,
+                            singleLine = false,
+                            maxLines = 5,
                             visualTransformation = inlineHighlightTransform,
-                            keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                            keyboardOptions = KeyboardOptions(imeAction = if (multiLineCount <= 1) ImeAction.Done else ImeAction.Default),
                             keyboardActions = KeyboardActions(onDone = { onSubmit() }),
                             textStyle = TextStyle(
                                 fontFamily = monoFont,
@@ -1120,15 +1267,100 @@ fun AddTaskDialog(
                 AsciiHorizontalBorder(corner = "|")
 
                 AsciiBoxActionRow(
-                    actions = listOf(
-                        Triple("[X Close]", palette.fgMuted, onDismiss),
-                        Triple("[+ Next]", palette.contextTag, onSubmitAndContinue),
-                        Triple("[+ Add]", palette.reminder, onSubmit)
-                    ),
+                    actions = if (multiLineCount >= 2) {
+                        listOf(
+                            Triple("[X Close]", palette.fgMuted, onDismiss),
+                            Triple("[+ Add $multiLineCount Tasks]", palette.reminder, onSubmitBatch)
+                        )
+                    } else {
+                        listOf(
+                            Triple("[X Close]", palette.fgMuted, onDismiss),
+                            Triple("[+ Next]", palette.contextTag, onSubmitAndContinue),
+                            Triple("[+ Add]", palette.reminder, onSubmit)
+                        )
+                    },
                     fontSizeSp = fontSizeSp
                 )
                 AsciiHorizontalBorder()
             }
+        }
+    }
+}
+
+/**
+ * Pure-ASCII modal for inspecting and resolving `.tick/conflicts/*.conflict` snapshots
+ * generated when concurrent external Syncthing/Dropbox edits collide with local edits.
+ */
+@Composable
+fun ConflictViewerDialog(
+    snapshot: ConflictSnapshot,
+    fontSizeSp: Int,
+    onOpenRawTodo: () -> Unit,
+    onMarkResolved: () -> Unit,
+    onDismiss: () -> Unit
+) {
+    val palette = LocalTickPalette.current
+    val monoFont = FontFamily.Monospace
+
+    Box(
+        modifier = Modifier
+            .fillMaxSize()
+            .background(palette.scrim)
+            .clickable(
+                interactionSource = remember { MutableInteractionSource() },
+                indication = null
+            ) { onDismiss() }
+            .padding(horizontal = 14.dp, vertical = 24.dp),
+        contentAlignment = Alignment.Center
+    ) {
+        Column(
+            modifier = Modifier
+                .fillMaxWidth()
+                .background(palette.bgSurface)
+                .clickable(
+                    interactionSource = remember { MutableInteractionSource() },
+                    indication = null
+                ) {}
+                .padding(10.dp)
+        ) {
+            AsciiTitledTopBorder(
+                badgeText = "! SYNC CONFLICT",
+                borderColor = palette.priorityA,
+                badgeColor = palette.priorityA,
+                rightBadgeText = "X Close",
+                rightBadgeColor = palette.fgMuted,
+                onRightBadgeClick = onDismiss
+            )
+            AsciiBoxBodyRow(
+                text = "File: ${snapshot.filename} (both variants kept in todo.txt)",
+                textColor = palette.fgMuted,
+                fontSizeSp = (fontSizeSp - 3).coerceAtLeast(11),
+                singleLine = true
+            )
+            AsciiHorizontalBorder(corner = "|")
+            Column(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .heightIn(min = 120.dp, max = 300.dp)
+                    .verticalScroll(rememberScrollState())
+            ) {
+                snapshot.content.lines().forEach { line ->
+                    AsciiBoxBodyRow(
+                        text = line.ifEmpty { " " },
+                        textColor = if (line.startsWith("#")) palette.fgMuted else palette.priorityB,
+                        fontSizeSp = (fontSizeSp - 2).coerceAtLeast(11)
+                    )
+                }
+            }
+            AsciiHorizontalBorder(corner = "|")
+            AsciiBoxActionRow(
+                actions = listOf(
+                    Triple("[# Edit todo.txt]", palette.contextTag, onOpenRawTodo),
+                    Triple("[x Resolved]", palette.reminder, onMarkResolved)
+                ),
+                fontSizeSp = (fontSizeSp - 1).coerceAtLeast(12)
+            )
+            AsciiHorizontalBorder()
         }
     }
 }

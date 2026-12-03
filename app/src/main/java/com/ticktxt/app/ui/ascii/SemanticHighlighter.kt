@@ -14,7 +14,60 @@ import com.ticktxt.app.ui.theme.TickSemanticPalette
 val DUE_TAG_REGEX = Regex("\\bdue:\\S+")
 val DUETIME_TAG_REGEX = Regex("\\bduetime:\\S+")
 val CHECKBOX_LINE_REGEX = Regex("^(\\s*[-*]\\s+\\[)([ xX])(\\]\\s*.*)$")
-val INLINE_MD_TOKEN_REGEX = Regex("(\\*\\*[^*]+\\*\\*|\\*[^*]+\\*|`[^`]+`)")
+val INLINE_MD_TOKEN_REGEX = Regex("(\\*\\*[^*]+\\*\\*|\\*[^*]+\\*|`[^`]+`|\\[\\[[^\\]]+\\]\\]|https?://\\S+)")
+val URL_REGEX = Regex("https?://[^\\s)\\]>]+")
+val WIKILINK_REGEX = Regex("\\[\\[([^\\]]+)\\]\\]")
+
+/**
+ * Highlights all occurrences of whitespace-separated search terms inside `text`.
+ */
+fun buildSearchHighlightedString(
+    text: String,
+    query: String,
+    baseColor: Color,
+    highlightBg: Color,
+    highlightFg: Color,
+    boldBase: Boolean = false
+): AnnotatedString {
+    val terms = query.trim().lowercase().split(Regex("\\s+")).filter { it.isNotEmpty() }
+    if (terms.isEmpty() || text.isEmpty()) {
+        return buildAnnotatedString {
+            withStyle(SpanStyle(color = baseColor, fontWeight = if (boldBase) FontWeight.Bold else FontWeight.Normal)) {
+                append(text)
+            }
+        }
+    }
+    val lower = text.lowercase()
+    val mask = BooleanArray(text.length)
+    for (term in terms) {
+        var idx = lower.indexOf(term)
+        while (idx >= 0) {
+            for (i in idx until (idx + term.length).coerceAtMost(text.length)) {
+                mask[i] = true
+            }
+            idx = lower.indexOf(term, idx + term.length)
+        }
+    }
+    return buildAnnotatedString {
+        var i = 0
+        while (i < text.length) {
+            val isHit = mask[i]
+            var j = i + 1
+            while (j < text.length && mask[j] == isHit) j++
+            val slice = text.substring(i, j)
+            if (isHit) {
+                withStyle(SpanStyle(color = highlightFg, background = highlightBg, fontWeight = FontWeight.Bold)) {
+                    append(slice)
+                }
+            } else {
+                withStyle(SpanStyle(color = baseColor, fontWeight = if (boldBase) FontWeight.Bold else FontWeight.Normal)) {
+                    append(slice)
+                }
+            }
+            i = j
+        }
+    }
+}
 
 fun toggleTagInText(rawText: String, tag: String): String {
     val tokens = rawText.trim().split(Regex("\\s+")).filter { it.isNotEmpty() }.toMutableList()
@@ -274,6 +327,16 @@ fun renderInlineMarkdown(
                         )
                     ) {
                         append(" " + token.substring(1, token.length - 1) + " ")
+                    }
+                }
+                token.startsWith("[[") && token.endsWith("]]") && token.length > 4 -> {
+                    withStyle(SpanStyle(color = palette.noteLink, fontWeight = FontWeight.Bold)) {
+                        append(token)
+                    }
+                }
+                token.startsWith("http://") || token.startsWith("https://") -> {
+                    withStyle(SpanStyle(color = palette.contextTag, fontWeight = FontWeight.Bold)) {
+                        append(token)
                     }
                 }
                 else -> {

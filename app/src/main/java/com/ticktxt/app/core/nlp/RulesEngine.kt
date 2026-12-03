@@ -72,6 +72,7 @@ data class TickRulesConfig(
     val tonightTime: LocalTime = LocalTime.of(20, 0),
     val afterLunchTime: LocalTime = LocalTime.of(13, 0),
     val eodTime: LocalTime = LocalTime.of(17, 0),
+    val dailyDigestTime: LocalTime? = null,
     val snoozePresets: List<String> = listOf("5m", "15m", "1h", "tomorrow_morning"),
     val maxSnoozes: Int = 5,
     val keywordToProject: Map<String, String> = DEFAULT_PROJECT_RULES,
@@ -315,6 +316,7 @@ object RulesEngine {
         var tonight = LocalTime.of(20, 0)
         var afterLunch = LocalTime.of(13, 0)
         var eod = LocalTime.of(17, 0)
+        var dailyDigest: LocalTime? = null
         var snoozePresets = listOf("5m", "15m", "1h", "tomorrow_morning")
         var maxSnoozes = 5
 
@@ -344,6 +346,7 @@ object RulesEngine {
                             "tonight" -> parseTime(v)?.let { tonight = it }
                             "after_lunch" -> parseTime(v)?.let { afterLunch = it }
                             "eod" -> parseTime(v)?.let { eod = it }
+                            "daily_digest" -> parseTime(v)?.let { dailyDigest = it }
                             "snooze_presets" -> snoozePresets = v.split(",").map { it.trim() }.filter { it.isNotEmpty() }
                             "max_snoozes" -> v.toIntOrNull()?.let { maxSnoozes = it }
                         }
@@ -385,6 +388,7 @@ object RulesEngine {
             tonightTime = tonight,
             afterLunchTime = afterLunch,
             eodTime = eod,
+            dailyDigestTime = dailyDigest,
             snoozePresets = snoozePresets,
             maxSnoozes = maxSnoozes,
             keywordToProject = projects,

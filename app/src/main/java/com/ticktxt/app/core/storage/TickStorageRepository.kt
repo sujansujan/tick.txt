@@ -14,6 +14,25 @@ import com.ticktxt.app.ui.theme.ThemeMode
 import java.io.File
 import java.time.LocalDate
 
+enum class TaskSortMode(val label: String) {
+    PRIORITY("Pri"),
+    DUE_DATE("Due"),
+    NEWEST("New")
+}
+
+enum class SwipeLeftAction(val label: String) {
+    BUMP_TOMORROW("+1d"),
+    SNOOZE_1H("zZ 1h"),
+    DELETE("Del"),
+    OFF("Off")
+}
+
+data class ConflictSnapshot(
+    val filename: String,
+    val timestampMs: Long,
+    val content: String
+)
+
 data class PersistedSettings(
     val themeMode: ThemeMode = ThemeMode.SYSTEM,
     val fontMode: FontMode = FontMode.MONOSPACE,
@@ -21,7 +40,11 @@ data class PersistedSettings(
     val autoSyncGoogleCalendar: Boolean = true,
     val defaultTimedReminder: String = "0m/n",
     val defaultDateOnlyReminder: String = "09:00/n",
-    val customSafUri: String? = null
+    val customSafUri: String? = null,
+    val sortMode: TaskSortMode = TaskSortMode.PRIORITY,
+    val swipeLeftAction: SwipeLeftAction = SwipeLeftAction.BUMP_TOMORROW,
+    val dailyDigestEnabled: Boolean = false,
+    val dailyDigestTime: String = "08:30"
 )
 
 data class SafFolderLoadResult(
@@ -137,6 +160,28 @@ class TickStorageRepository(private val context: Context) {
         }.getOrDefault(0)
     }
 
+    fun listConflictSnapshots(): List<ConflictSnapshot> = synchronized(ioLock) {
+        runCatching {
+            conflictsDir.listFiles { f -> f.isFile && f.name.endsWith(".conflict") }
+                ?.sortedByDescending { it.lastModified() }
+                ?.map { f ->
+                    ConflictSnapshot(
+                        filename = f.name,
+                        timestampMs = f.lastModified(),
+                        content = runCatching { f.readText(Charsets.UTF_8) }.getOrDefault("")
+                    )
+                }
+                ?: emptyList()
+        }.getOrDefault(emptyList())
+    }
+
+    fun resolveConflictSnapshot(filename: String) = synchronized(ioLock) {
+        runCatching {
+            File(conflictsDir, filename).takeIf { it.exists() }?.delete()
+        }
+        Unit
+    }
+
     fun restoreLatestTodoBackup(): List<TodoTask>? = synchronized(ioLock) {
         runCatching {
             val latestBak = backupsDir.listFiles { f ->
@@ -179,8 +224,37 @@ class TickStorageRepository(private val context: Context) {
     }
 
     /**
+     * Checks whether the SAF folder's files changed since the last sync using metadata (`lastModified` + `length`)
+     * so `ON_RESUME` avoids redundant SAF stream reads when nothing changed externally.
+     */
+    fun hasSafChangedSinceLastLoad(): Boolean = synchronized(ioLock) {
+        val uriStr = prefs.getString(KEY_SAF_URI, null) ?: return@synchronized false
+        val safDir = resolveSafDirectory(uriStr) ?: return@synchronized false
+        val sig = computeSafMetadataSignature(safDir)
+        val prev = sharedLastSafSignature
+        prev == null || prev != sig
+    }
+
+    private fun computeSafMetadataSignature(safDir: DocumentFile): String {
+        val sb = StringBuilder()
+        fun appendDoc(label: String, doc: DocumentFile?) {
+            if (doc != null) sb.append(label).append('=').append(doc.lastModified()).append(':').append(doc.length()).append(';')
+        }
+        appendDoc("todo", findFileIgnoreCase(safDir, "todo.txt") ?: findFileIgnoreCase(safDir, "tasks.txt"))
+        appendDoc("done", findFileIgnoreCase(safDir, "done.txt"))
+        appendDoc("rules", findFileIgnoreCase(safDir, "tick.rules.txt"))
+        val notesSub = findSubdirIgnoreCase(safDir, "notes")
+        if (notesSub != null) {
+            notesSub.listFiles().sortedBy { it.name.orEmpty() }.forEach { doc ->
+                if (doc.isFile) appendDoc("n:${doc.name}", doc)
+            }
+        }
+        return sb.toString()
+    }
+
+    /**
      * Called immediately when the user selects a folder via `[/ Folder]` (or taps `[~ Reload]`).
-     * Loads `todo.txt`, `done.txt`, `tick.rules.txt`, and Markdown `.md` notes from the SAF folder.
+     * Loads `todo.txt`, `done.txt`, `tick.rules.txt`, and Markdown/plain-text notes from the SAF folder.
      */
     fun loadAllFromSafFolder(customUriStr: String? = null): SafFolderLoadResult = synchronized(ioLock) {
         ensureInitialized()
@@ -272,6 +346,8 @@ class TickStorageRepository(private val context: Context) {
             localNotes
         }
 
+        sharedLastSafSignature = computeSafMetadataSignature(safDir)
+
         SafFolderLoadResult(
             tasks = loadedTasks,
             doneLines = loadedDoneLines,
@@ -284,7 +360,8 @@ class TickStorageRepository(private val context: Context) {
     private fun syncSafNotesToLocalDir(safNotes: List<Pair<String, String>>) {
         val incomingNames = HashSet<String>()
         for ((fname, content) in safNotes) {
-            val safeName = NotesRepository.toHumanReadableFilename(fname, ".md")
+            val defaultExt = if (fname.endsWith(".txt", ignoreCase = true)) ".txt" else ".md"
+            val safeName = NotesRepository.toHumanReadableFilename(fname, defaultExt)
             incomingNames.add(safeName.lowercase())
             val target = File(notesDir, safeName)
             AtomicFileWriter.writeAtomically(target, content.trimEnd() + "\n")
@@ -460,6 +537,10 @@ class TickStorageRepository(private val context: Context) {
         val rawDateRem = prefs.getString(KEY_DATE_REM, "09:00/n")?.trim().orEmpty()
         val dateOnlyRem = if (ReminderSpec.parse(rawDateRem) != null) rawDateRem else "09:00/n"
         val safUri = prefs.getString(KEY_SAF_URI, null)
+        val sortStr = prefs.getString(KEY_SORT_MODE, TaskSortMode.PRIORITY.name) ?: TaskSortMode.PRIORITY.name
+        val swipeStr = prefs.getString(KEY_SWIPE_LEFT, SwipeLeftAction.BUMP_TOMORROW.name) ?: SwipeLeftAction.BUMP_TOMORROW.name
+        val digestEnabled = prefs.getBoolean(KEY_DIGEST_ENABLED, false)
+        val digestTime = prefs.getString(KEY_DIGEST_TIME, "08:30") ?: "08:30"
 
         return PersistedSettings(
             themeMode = runCatching { ThemeMode.valueOf(themeStr) }.getOrDefault(ThemeMode.SYSTEM),
@@ -468,7 +549,11 @@ class TickStorageRepository(private val context: Context) {
             autoSyncGoogleCalendar = autoSyncCal,
             defaultTimedReminder = timedRem,
             defaultDateOnlyReminder = dateOnlyRem,
-            customSafUri = safUri
+            customSafUri = safUri,
+            sortMode = runCatching { TaskSortMode.valueOf(sortStr) }.getOrDefault(TaskSortMode.PRIORITY),
+            swipeLeftAction = runCatching { SwipeLeftAction.valueOf(swipeStr) }.getOrDefault(SwipeLeftAction.BUMP_TOMORROW),
+            dailyDigestEnabled = digestEnabled,
+            dailyDigestTime = digestTime
         )
     }
 
@@ -481,6 +566,10 @@ class TickStorageRepository(private val context: Context) {
             .putString(KEY_TIMED_REM, settings.defaultTimedReminder)
             .putString(KEY_DATE_REM, settings.defaultDateOnlyReminder)
             .putString(KEY_SAF_URI, settings.customSafUri)
+            .putString(KEY_SORT_MODE, settings.sortMode.name)
+            .putString(KEY_SWIPE_LEFT, settings.swipeLeftAction.name)
+            .putBoolean(KEY_DIGEST_ENABLED, settings.dailyDigestEnabled)
+            .putString(KEY_DIGEST_TIME, settings.dailyDigestTime)
             .commit()
     }
 
@@ -567,8 +656,9 @@ class TickStorageRepository(private val context: Context) {
                 if (doc.isFile && (name.endsWith(".md", ignoreCase = true) || name.endsWith(".txt", ignoreCase = true))) {
                     if (name.lowercase() !in reservedNames) {
                         val text = readDocumentText(doc) ?: continue
-                        val mdName = NotesRepository.toHumanReadableFilename(name, ".md")
-                        collected[mdName] = text
+                        val ext = if (name.endsWith(".txt", ignoreCase = true)) ".txt" else ".md"
+                        val safeName = NotesRepository.toHumanReadableFilename(name, ext)
+                        collected[safeName] = text
                     }
                 }
             }
@@ -595,16 +685,18 @@ class TickStorageRepository(private val context: Context) {
         content: String,
         preResolvedDir: DocumentFile? = null
     ) {
-        val safeMdName = NotesRepository.toHumanReadableFilename(filename, ".md")
+        val defaultExt = if (filename.endsWith(".txt", ignoreCase = true)) ".txt" else ".md"
+        val safeName = NotesRepository.toHumanReadableFilename(filename, defaultExt)
+        val mimeType = if (safeName.endsWith(".txt", ignoreCase = true)) "text/plain" else "text/markdown"
         val safDir = preResolvedDir ?: resolveSafDirectory(prefs.getString(KEY_SAF_URI, null)) ?: return
         runCatching {
-            val rootExisting = findFileIgnoreCase(safDir, safeMdName)
+            val rootExisting = findFileIgnoreCase(safDir, safeName)
             if (rootExisting != null) {
                 writeDocumentText(rootExisting, content)
                 return
             }
             val notesSubdir = findSubdirIgnoreCase(safDir, "notes") ?: safDir.createDirectory("notes") ?: safDir
-            val doc = findFileIgnoreCase(notesSubdir, safeMdName) ?: notesSubdir.createFile("text/markdown", safeMdName) ?: return
+            val doc = findFileIgnoreCase(notesSubdir, safeName) ?: notesSubdir.createFile(mimeType, safeName) ?: return
             writeDocumentText(doc, content)
         }
     }
@@ -623,6 +715,8 @@ class TickStorageRepository(private val context: Context) {
         private val ioLock = Any()
         @Volatile
         private var sharedLastSyncedTodoText: String? = null
+        @Volatile
+        private var sharedLastSafSignature: String? = null
 
         const val PREFS_NAME = "tick_txt_preferences"
         private const val KEY_THEME = "pref_theme_mode"
@@ -633,5 +727,9 @@ class TickStorageRepository(private val context: Context) {
         private const val KEY_SAF_URI = "pref_saf_uri"
         private const val KEY_AUTO_GCAL = "pref_auto_gcal"
         private const val KEY_INITIAL_SEED_DONE = "pref_initial_seed_done"
+        private const val KEY_SORT_MODE = "pref_sort_mode"
+        private const val KEY_SWIPE_LEFT = "pref_swipe_left"
+        private const val KEY_DIGEST_ENABLED = "pref_digest_enabled"
+        private const val KEY_DIGEST_TIME = "pref_digest_time"
     }
 }

@@ -383,7 +383,10 @@ fun AsciiBoxAnnotatedBodyRow(
 fun AsciiSectionDivider(
     title: String,
     accentColor: Color,
-    lineColor: Color = LocalTickPalette.current.border
+    lineColor: Color = LocalTickPalette.current.border,
+    rightActionLabel: String? = null,
+    rightActionColor: Color = accentColor,
+    onRightAction: (() -> Unit)? = null
 ) {
     Row(
         modifier = Modifier
@@ -398,7 +401,8 @@ fun AsciiSectionDivider(
             lineHeight = 14.sp,
             fontFamily = FontFamily.Monospace,
             softWrap = false,
-            maxLines = 1
+            maxLines = 1,
+            modifier = Modifier.clearAndSetSemantics {}
         )
         Text(
             text = title,
@@ -417,7 +421,8 @@ fun AsciiSectionDivider(
             lineHeight = 14.sp,
             fontFamily = FontFamily.Monospace,
             softWrap = false,
-            maxLines = 1
+            maxLines = 1,
+            modifier = Modifier.clearAndSetSemantics {}
         )
         Text(
             text = DASH_FILL_240,
@@ -428,8 +433,35 @@ fun AsciiSectionDivider(
             maxLines = 1,
             softWrap = false,
             overflow = TextOverflow.Clip,
-            modifier = Modifier.weight(1f)
+            modifier = Modifier
+                .weight(1f)
+                .clearAndSetSemantics {}
         )
+        if (rightActionLabel != null && onRightAction != null) {
+            Text(
+                text = " $rightActionLabel ",
+                color = rightActionColor,
+                fontWeight = FontWeight.Bold,
+                fontSize = 11.sp,
+                lineHeight = 14.sp,
+                fontFamily = FontFamily.Monospace,
+                softWrap = false,
+                maxLines = 1,
+                modifier = Modifier
+                    .clickable { onRightAction() }
+                    .padding(vertical = 2.dp)
+            )
+            Text(
+                text = "--",
+                color = lineColor,
+                fontSize = 11.sp,
+                lineHeight = 14.sp,
+                fontFamily = FontFamily.Monospace,
+                softWrap = false,
+                maxLines = 1,
+                modifier = Modifier.clearAndSetSemantics {}
+            )
+        }
     }
 }
 

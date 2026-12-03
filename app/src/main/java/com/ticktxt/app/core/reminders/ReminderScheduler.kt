@@ -43,6 +43,65 @@ class ReminderScheduler(private val context: Context) {
 
     fun getSnoozeStateStore(): SnoozeStateStore = SnoozeStateStore(snoozeStateFile)
 
+    fun getActiveSnoozes(): Map<String, Long> = getSnoozeStateStore().getActiveSnoozes()
+
+    fun clearSnoozeForTask(taskStableId: String) {
+        getSnoozeStateStore().clearForTask(taskStableId)
+    }
+
+    /**
+     * Schedules or cancels the optional Morning Briefing digest notification.
+     */
+    fun scheduleDailyDigest(enabled: Boolean, time: LocalTime, now: ZonedDateTime = ZonedDateTime.now()) {
+        val intent = Intent(context, AlarmBroadcastReceiver::class.java).apply {
+            action = ACTION_DAILY_DIGEST
+        }
+        val pi = PendingIntent.getBroadcast(
+            context,
+            REQ_CODE_DAILY_DIGEST,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        if (!enabled) {
+            alarmManager.cancel(pi)
+            pi.cancel()
+            return
+        }
+        val todayTarget = ZonedDateTime.of(now.toLocalDate(), time, now.zone)
+        val nextTrigger = if (todayTarget.isAfter(now.plusSeconds(30))) todayTarget else todayTarget.plusDays(1)
+        val triggerMs = nextTrigger.toInstant().toEpochMilli()
+        try {
+            if (canScheduleExact()) {
+                alarmManager.setExactAndAllowWhileIdle(AlarmManager.RTC_WAKEUP, triggerMs, pi)
+            } else {
+                alarmManager.setWindow(AlarmManager.RTC_WAKEUP, triggerMs, 5 * 60_000L, pi)
+            }
+        } catch (_: SecurityException) {
+            alarmManager.setWindow(AlarmManager.RTC_WAKEUP, triggerMs, 5 * 60_000L, pi)
+        }
+    }
+
+    /**
+     * Schedules a lightweight midnight rollover broadcast so home-screen widget
+     * `[today]` / `[!late]` badges update cleanly at 00:00.
+     */
+    fun scheduleMidnightRollover(now: ZonedDateTime = ZonedDateTime.now()) {
+        val intent = Intent(context, AlarmBroadcastReceiver::class.java).apply {
+            action = ACTION_MIDNIGHT_ROLLOVER
+        }
+        val pi = PendingIntent.getBroadcast(
+            context,
+            REQ_CODE_MIDNIGHT_ROLLOVER,
+            intent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val nextMidnight = now.toLocalDate().plusDays(1).atStartOfDay(now.zone).plusSeconds(5)
+        val triggerMs = nextMidnight.toInstant().toEpochMilli()
+        runCatching {
+            alarmManager.setWindow(AlarmManager.RTC, triggerMs, 60_000L, pi)
+        }
+    }
+
     fun canScheduleExact(): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
             runCatching { alarmManager.canScheduleExactAlarms() }.getOrDefault(false)
@@ -302,6 +361,11 @@ class ReminderScheduler(private val context: Context) {
         const val ACTION_MARK_DONE = "com.ticktxt.app.ACTION_MARK_DONE"
         const val ACTION_TASKS_UPDATED = "com.ticktxt.app.ACTION_TASKS_UPDATED"
         const val ACTION_ALARM_FIRED_UI = "com.ticktxt.app.ACTION_ALARM_FIRED_UI"
+        const val ACTION_DAILY_DIGEST = "com.ticktxt.app.ACTION_DAILY_DIGEST"
+        const val ACTION_MIDNIGHT_ROLLOVER = "com.ticktxt.app.ACTION_MIDNIGHT_ROLLOVER"
+
+        private const val REQ_CODE_DAILY_DIGEST = 900101
+        private const val REQ_CODE_MIDNIGHT_ROLLOVER = 900102
 
         const val EXTRA_REMINDER_ID = "extra_reminder_id"
         const val EXTRA_TASK_ID = "extra_task_id"

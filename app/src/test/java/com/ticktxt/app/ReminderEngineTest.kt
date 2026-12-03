@@ -124,5 +124,11 @@ class ReminderEngineTest {
             maxSnoozesAllowed = 1
         )
         assertFalse(secondSnooze)
+
+        val activeSnoozes = snoozeStore.getActiveSnoozes(nowEpochMs = now.toInstant().toEpochMilli())
+        assertEquals(now.plusHours(1).toInstant().toEpochMilli(), activeSnoozes[noteSchedules[0].taskStableId])
+
+        snoozeStore.acknowledgeAndDismiss(noteSchedules[0].taskStableId, "2026-11-05@07:30/a/svm1")
+        assertTrue(snoozeStore.getActiveSnoozes(nowEpochMs = now.toInstant().toEpochMilli()).isEmpty())
     }
 }

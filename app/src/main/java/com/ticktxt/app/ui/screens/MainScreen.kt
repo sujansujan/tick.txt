@@ -61,6 +61,12 @@ import androidx.compose.ui.focus.FocusRequester
 import androidx.compose.ui.focus.focusRequester
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.SolidColor
+import androidx.compose.ui.input.key.Key
+import androidx.compose.ui.input.key.KeyEventType
+import androidx.compose.ui.input.key.isCtrlPressed
+import androidx.compose.ui.input.key.key
+import androidx.compose.ui.input.key.onPreviewKeyEvent
+import androidx.compose.ui.input.key.type
 import androidx.compose.ui.platform.LocalClipboardManager
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalFocusManager
@@ -82,6 +88,8 @@ import com.ticktxt.app.core.nlp.SmartAddParser
 import com.ticktxt.app.core.notes.NotesRepository
 import com.ticktxt.app.core.notes.PlainTextSearchIndex
 import com.ticktxt.app.core.reminders.ReminderScheduler
+import com.ticktxt.app.core.storage.SwipeLeftAction
+import com.ticktxt.app.core.storage.TaskSortMode
 import com.ticktxt.app.core.todotxt.TodoParser
 import com.ticktxt.app.core.todotxt.TodoTask
 import com.ticktxt.app.ui.ascii.AsciiBoxBodyRow
@@ -94,6 +102,7 @@ import com.ticktxt.app.ui.ascii.AsciiTitledTopBorder
 import com.ticktxt.app.ui.ascii.PlainTextSportsAscii
 import com.ticktxt.app.ui.ascii.rememberTickHaptics
 import com.ticktxt.app.ui.components.AddTaskDialog
+import com.ticktxt.app.ui.components.ConflictViewerDialog
 import com.ticktxt.app.ui.components.EditTaskDialog
 import com.ticktxt.app.ui.components.KeepAsciiMarkdownCard
 import com.ticktxt.app.ui.components.NoteEditorDialog
@@ -125,6 +134,7 @@ data class ActiveAlarmPayload(
 private sealed class TaskListEntry(val listKey: String) {
     data class SectionHeader(val id: String, val title: String, val color: Color) : TaskListEntry("hdr:$id")
     data class TaskRow(val task: TodoTask) : TaskListEntry("${task.lineNumber}:${task.rawLine}")
+    data class ArchivedRow(val index: Int, val rawLine: String, val parsed: TodoTask) : TaskListEntry("arch:$index:$rawLine")
 }
 
 @OptIn(ExperimentalLayoutApi::class, ExperimentalMaterial3Api::class)
@@ -151,6 +161,8 @@ fun MainScreen(
     val doneLines = uiState.doneLines
     val activeRules = uiState.activeRules
     val notes = uiState.notes
+    val activeSnoozes = uiState.activeSnoozes
+    val conflictSnapshots = uiState.conflictSnapshots
     val backupCount = uiState.backupCount
     val isInitialLoadDone = uiState.isInitialLoadDone
     val activeFilter = uiState.activeFilter
@@ -158,7 +170,8 @@ fun MainScreen(
     val showSearchBar = uiState.showSearchBar
     val searchQuery = uiState.searchQuery
     val statusBanner = uiState.statusBanner
-    val undoSnapshot = uiState.undoSnapshot
+    val showBannerUndo = uiState.showBannerUndo
+    val undoStackSize = uiState.undoStack.size
     val activeAlarmOverlay = uiState.activeAlarmOverlay
     val fontScaleSp = settings.fontSizeSp
 
@@ -356,10 +369,11 @@ fun MainScreen(
         onDispose { runCatching { context.unregisterReceiver(receiver) } }
     }
 
-    BackHandler(enabled = true) {
+    fun handleBackOrEscape(): Boolean {
         when {
             showEditDueDateWheel -> showEditDueDateWheel = false
             showAddDueDateWheel -> showAddDueDateWheel = false
+            uiState.viewingConflict != null -> viewModel.closeConflictViewer()
             uiState.rawEditorKind != null -> viewModel.closeRawEditor()
             activeAlarmOverlay != null -> viewModel.dismissAlarmOverlayToTray()
             uiState.editingTask != null -> viewModel.closeEditTask()
@@ -381,7 +395,14 @@ fun MainScreen(
                 lastCommittedPage = 0
                 coroutineScope.launch { pagerState.animateScrollToPage(0) }
             }
-            else -> (context as? Activity)?.finish()
+            else -> return false
+        }
+        return true
+    }
+
+    BackHandler(enabled = true) {
+        if (!handleBackOrEscape()) {
+            (context as? Activity)?.finish()
         }
     }
 
@@ -432,7 +453,30 @@ fun MainScreen(
     }
 
     val todayDate = currentNow.toLocalDate()
-    val filteredTasks = remember(tasks, activeFilter, searchQuery, searchHits, todayDate) {
+
+    val taskComparator = remember(settings.sortMode) {
+        when (settings.sortMode) {
+            TaskSortMode.PRIORITY ->
+                compareBy<TodoTask> { it.isCompleted }
+                    .thenBy { it.priority ?: '[' }
+                    .thenBy { it.dueDate ?: LocalDate.MAX }
+                    .thenBy { it.dueTime ?: LocalTime.MAX }
+                    .thenBy { it.lineNumber }
+            TaskSortMode.DUE_DATE ->
+                compareBy<TodoTask> { it.isCompleted }
+                    .thenBy { it.dueDate ?: LocalDate.MAX }
+                    .thenBy { it.dueTime ?: LocalTime.MAX }
+                    .thenBy { it.priority ?: '[' }
+                    .thenBy { it.lineNumber }
+            TaskSortMode.NEWEST ->
+                compareBy<TodoTask> { it.isCompleted }
+                    .thenByDescending { it.creationDate ?: LocalDate.MIN }
+                    .thenByDescending { it.lineNumber }
+        }
+    }
+
+    val filteredTasks = remember(tasks, activeFilter, searchQuery, searchHits, todayDate, taskComparator) {
+        if (activeFilter == "archive" && searchQuery.isBlank()) return@remember emptyList()
         val matchedTaskIds = if (searchQuery.isBlank()) null else searchHits.filter { it.kind == "task" }.map { it.id }.toSet()
         tasks.filter { task ->
             if (task.isBlankOrComment) return@filter false
@@ -442,22 +486,33 @@ fun MainScreen(
                 matchedTaskIds != null -> true
                 activeFilter == "open" -> !task.isCompleted && !isDeferred
                 activeFilter == "due" -> !task.isCompleted && !isDeferred && task.dueDate != null
+                activeFilter == "deferred" -> !task.isCompleted && isDeferred
                 activeFilter == "done" -> task.isCompleted
+                activeFilter == "archive" -> false
                 activeFilter.startsWith("+") -> task.projects.contains(activeFilter.drop(1))
                 activeFilter.startsWith("@") -> task.contexts.contains(activeFilter.drop(1))
                 else -> true
             }
-        }.sortedWith(
-            compareBy<TodoTask> { it.isCompleted }
-                .thenBy { it.priority ?: '[' }
-                .thenBy { it.dueDate ?: LocalDate.MAX }
-                .thenBy { it.dueTime ?: LocalTime.MAX }
-                .thenBy { it.lineNumber }
-        )
+        }.sortedWith(taskComparator)
     }
 
-    val taskListEntries: List<TaskListEntry> = remember(filteredTasks, activeFilter, searchQuery, currentNow, palette) {
-        if (activeFilter != "open" || searchQuery.isNotBlank() || filteredTasks.isEmpty()) {
+    val archivedEntries = remember(doneLines, activeFilter, searchQuery) {
+        if (activeFilter != "archive") emptyList()
+        else {
+            val qTerms = searchQuery.trim().lowercase().split(Regex("\\s+")).filter { it.isNotEmpty() }
+            doneLines.asReversed().mapIndexedNotNull { idx, line ->
+                val trimmed = line.trim()
+                if (trimmed.isEmpty()) return@mapIndexedNotNull null
+                if (qTerms.isNotEmpty() && !qTerms.all { trimmed.lowercase().contains(it) }) return@mapIndexedNotNull null
+                TaskListEntry.ArchivedRow(idx, trimmed, TodoParser.parseLine(trimmed, idx + 1))
+            }
+        }
+    }
+
+    val taskListEntries: List<TaskListEntry> = remember(filteredTasks, archivedEntries, activeFilter, searchQuery, currentNow, palette) {
+        if (activeFilter == "archive") {
+            archivedEntries
+        } else if (activeFilter != "open" || searchQuery.isNotBlank() || filteredTasks.isEmpty()) {
             filteredTasks.map { TaskListEntry.TaskRow(it) }
         } else {
             val overdue = mutableListOf<TodoTask>()
@@ -502,6 +557,28 @@ fun MainScreen(
         }
     }
 
+    // 7-Day ASCII Scoreboard stats (across both todo.txt completed & done.txt archive)
+    val weeklyScoreboard = remember(tasks, doneLines, todayDate) {
+        val countsByDate = HashMap<LocalDate, Int>()
+        for (t in tasks) {
+            if (t.isCompleted && t.completionDate != null) {
+                countsByDate[t.completionDate] = (countsByDate[t.completionDate] ?: 0) + 1
+            }
+        }
+        for (line in doneLines) {
+            val parsed = TodoParser.parseLine(line)
+            val d = parsed.completionDate
+            if (d != null) {
+                countsByDate[d] = (countsByDate[d] ?: 0) + 1
+            }
+        }
+        (6 downTo 0).map { daysAgo ->
+            val d = todayDate.minusDays(daysAgo.toLong())
+            val dayLabel = d.format(DateTimeFormatter.ofPattern("EEE", Locale.ENGLISH)).take(2)
+            dayLabel to (countsByDate[d] ?: 0)
+        }
+    }
+
     val filteredNotes = remember(notes, searchQuery, matchedNoteHits) {
         if (searchQuery.isBlank()) {
             notes
@@ -516,7 +593,8 @@ fun MainScreen(
         for (t in tasks) {
             if (t.isBlankOrComment) continue
             for (linked in t.linkedNotes) {
-                val key = NotesRepository.toHumanReadableFilename(linked, ".md").lowercase()
+                val defaultExt = if (linked.endsWith(".txt", ignoreCase = true)) ".txt" else ".md"
+                val key = NotesRepository.toHumanReadableFilename(linked, defaultExt).lowercase()
                 counts[key] = (counts[key] ?: 0) + 1
             }
         }
@@ -533,6 +611,12 @@ fun MainScreen(
         tasks.count {
             !it.isBlankOrComment && !it.isCompleted &&
                 (it.thresholdDate == null || !it.thresholdDate!!.isAfter(todayDate))
+        }
+    }
+    val deferredCount = remember(tasks, todayDate) {
+        tasks.count {
+            !it.isBlankOrComment && !it.isCompleted &&
+                it.thresholdDate != null && it.thresholdDate!!.isAfter(todayDate)
         }
     }
     val headerDateLabel = remember(todayDate) {
@@ -569,6 +653,39 @@ fun MainScreen(
             .background(palette.bg)
             .statusBarsPadding()
             .navigationBarsPadding()
+            .onPreviewKeyEvent { keyEvent ->
+                if (keyEvent.type != KeyEventType.KeyDown) return@onPreviewKeyEvent false
+                when {
+                    keyEvent.key == Key.Escape -> handleBackOrEscape()
+                    keyEvent.isCtrlPressed && keyEvent.key == Key.N -> {
+                        viewModel.openAddTaskPopup()
+                        true
+                    }
+                    keyEvent.isCtrlPressed && keyEvent.key == Key.F -> {
+                        viewModel.setShowSearchBar(true)
+                        true
+                    }
+                    keyEvent.isCtrlPressed && keyEvent.key == Key.Z -> {
+                        if (uiState.undoStack.isNotEmpty()) {
+                            viewModel.performUndo()
+                            true
+                        } else false
+                    }
+                    keyEvent.isCtrlPressed && keyEvent.key == Key.One -> {
+                        coroutineScope.launch { pagerState.animateScrollToPage(0) }
+                        true
+                    }
+                    keyEvent.isCtrlPressed && keyEvent.key == Key.Two -> {
+                        coroutineScope.launch { pagerState.animateScrollToPage(1) }
+                        true
+                    }
+                    keyEvent.isCtrlPressed && keyEvent.key == Key.Three -> {
+                        coroutineScope.launch { pagerState.animateScrollToPage(2) }
+                        true
+                    }
+                    else -> false
+                }
+            }
     ) {
         Column(modifier = Modifier.fillMaxSize()) {
             // DAILY SCOREBOARD MICRO-HEADER
@@ -629,7 +746,7 @@ fun MainScreen(
                                         modifier = Modifier
                                             .weight(1f)
                                             .horizontalScroll(rememberScrollState()),
-                                        horizontalArrangement = Arrangement.spacedBy(10.dp),
+                                        horizontalArrangement = Arrangement.spacedBy(8.dp),
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
                                         val allTabCount = tasks.count { !it.isBlankOrComment }
@@ -639,12 +756,16 @@ fun MainScreen(
                                         }
                                         val doneTabCount = tasks.count { !it.isBlankOrComment && it.isCompleted }
 
-                                        listOf(
-                                            "open" to (if (activeOpenCount > 0) "Open($activeOpenCount)" else "Open"),
-                                            "all" to (if (allTabCount > 0) "All($allTabCount)" else "All"),
-                                            "due" to (if (dueTabCount > 0) "Due($dueTabCount)" else "Due"),
-                                            "done" to (if (doneTabCount > 0) "Done($doneTabCount)" else "Done")
-                                        ).forEach { (fKey, fLabel) ->
+                                        buildList {
+                                            add("open" to (if (activeOpenCount > 0) "Open($activeOpenCount)" else "Open"))
+                                            add("due" to (if (dueTabCount > 0) "Due($dueTabCount)" else "Due"))
+                                            if (deferredCount > 0 || activeFilter == "deferred") {
+                                                add("deferred" to "Defer($deferredCount)")
+                                            }
+                                            add("done" to (if (doneTabCount > 0) "Done($doneTabCount)" else "Done"))
+                                            add("archive" to (if (doneLines.isNotEmpty()) "Arch(${doneLines.size})" else "Arch"))
+                                            add("all" to (if (allTabCount > 0) "All($allTabCount)" else "All"))
+                                        }.forEach { (fKey, fLabel) ->
                                             val active = activeFilter == fKey && searchQuery.isBlank()
                                             Text(
                                                 text = if (active) " $fLabel " else fLabel,
@@ -682,6 +803,23 @@ fun MainScreen(
                                                 .padding(vertical = 4.dp, horizontal = 3.dp)
                                         )
 
+                                        // 1-Tap Sort Cycle (`Pri | Due | New`)
+                                        Text(
+                                            text = "[S:${settings.sortMode.label}]",
+                                            color = palette.priorityB,
+                                            fontWeight = FontWeight.Bold,
+                                            fontSize = (fontScaleSp - 2).coerceAtLeast(12).sp,
+                                            fontFamily = monoFont,
+                                            softWrap = false,
+                                            maxLines = 1,
+                                            modifier = Modifier
+                                                .clickable {
+                                                    haptics.tap()
+                                                    viewModel.cycleSortMode()
+                                                }
+                                                .padding(vertical = 4.dp, horizontal = 3.dp)
+                                        )
+
                                         val searchActive = showSearchBar || searchQuery.isNotBlank()
                                         Text(
                                             text = if (searchActive) " / " else "[/]",
@@ -701,6 +839,23 @@ fun MainScreen(
                                         )
                                     }
                                     Text(text = " |", color = palette.border, fontSize = 12.sp, fontFamily = monoFont)
+                                }
+
+                                if (conflictSnapshots.isNotEmpty()) {
+                                    AsciiHorizontalBorder(corner = "|")
+                                    AsciiBoxLeftRightRow(
+                                        left = "! Sync conflict (${conflictSnapshots.size} snapshot)",
+                                        right = "[Review ->]",
+                                        leftColor = palette.priorityA,
+                                        rightColor = palette.priorityB,
+                                        fontSizeSp = (fontScaleSp - 2).coerceAtLeast(11),
+                                        boldLeft = true,
+                                        boldRight = true,
+                                        onClick = {
+                                            haptics.tap()
+                                            viewModel.openConflictViewer(conflictSnapshots.first())
+                                        }
+                                    )
                                 }
 
                                 if (showSearchBar) {
@@ -726,7 +881,7 @@ fun MainScreen(
                                         ) {
                                             if (searchQuery.isEmpty()) {
                                                 Text(
-                                                    text = "Search tasks & notes...",
+                                                    text = "Search tasks, notes & archive...",
                                                     color = palette.fgMuted,
                                                     fontSize = (fontScaleSp - 2).coerceAtLeast(12).sp,
                                                     fontFamily = monoFont,
@@ -812,6 +967,34 @@ fun MainScreen(
                                     contentPadding = PaddingValues(bottom = 58.dp),
                                     verticalArrangement = Arrangement.spacedBy(5.dp)
                                 ) {
+                                    // 7-Day ASCII Scoreboard at top of Done / Archive views
+                                    if ((activeFilter == "done" || activeFilter == "archive") && searchQuery.isBlank()) {
+                                        item(key = "weekly_scoreboard") {
+                                            val weekTotal = weeklyScoreboard.sumOf { it.second }
+                                            val maxDay = (weeklyScoreboard.maxOfOrNull { it.second } ?: 1).coerceAtLeast(1)
+                                            val sparkChars = listOf("·", "▁", "▂", "▃", "▄", "▅", "▆", "█")
+                                            val barLine = weeklyScoreboard.joinToString("  ") { (lbl, cnt) ->
+                                                val idx = if (cnt == 0) 0 else ((cnt.toFloat() / maxDay) * 7f).toInt().coerceIn(1, 7)
+                                                "$lbl:${sparkChars[idx]}$cnt"
+                                            }
+                                            Column(modifier = Modifier.fillMaxWidth()) {
+                                                AsciiTitledTopBorder(
+                                                    badgeText = "* 7-DAY SCOREBOARD",
+                                                    badgeColor = palette.reminder,
+                                                    rightBadgeText = "7d:$weekTotal | arch:${doneLines.size}",
+                                                    rightBadgeColor = palette.project
+                                                )
+                                                AsciiBoxBodyRow(
+                                                    text = barLine,
+                                                    textColor = palette.fg,
+                                                    fontSizeSp = (fontScaleSp - 3).coerceAtLeast(11),
+                                                    singleLine = true
+                                                )
+                                                AsciiHorizontalBorder()
+                                            }
+                                        }
+                                    }
+
                                     if (taskListEntries.isEmpty() && isInitialLoadDone) {
                                         item {
                                             Column(
@@ -859,9 +1042,11 @@ fun MainScreen(
                                                 }
                                                 AsciiBoxBodyRow(
                                                     text = if (searchQuery.isNotBlank()) {
-                                                        "No tasks matching \"$searchQuery\""
+                                                        "No items matching \"$searchQuery\""
+                                                    } else if (activeFilter == "archive") {
+                                                        "done.txt archive is empty."
                                                     } else {
-                                                        "Zero pending items in [$activeFilter] -- plain text is clean."
+                                                        "Zero items in [$activeFilter] -- plain text is clean."
                                                     },
                                                     textColor = palette.fgMuted,
                                                     fontSizeSp = (fontScaleSp - 1).coerceAtLeast(12)
@@ -887,12 +1072,42 @@ fun MainScreen(
                                                 is TaskListEntry.SectionHeader -> {
                                                     AsciiSectionDivider(
                                                         title = entry.title,
-                                                        accentColor = entry.color
+                                                        accentColor = entry.color,
+                                                        rightActionLabel = if (entry.id == "overdue") "[-> Today]" else null,
+                                                        rightActionColor = palette.reminder,
+                                                        onRightAction = if (entry.id == "overdue") {
+                                                            {
+                                                                haptics.confirm()
+                                                                viewModel.rescheduleAllOverdueToToday(currentNow)
+                                                            }
+                                                        } else null
                                                     )
+                                                }
+                                                is TaskListEntry.ArchivedRow -> {
+                                                    val archivedTask = entry.parsed
+                                                    Column(modifier = Modifier.fillMaxWidth()) {
+                                                        AsciiTitledTopBorder(
+                                                            badgeText = "DONE ${archivedTask.completionDate ?: ""}".trim(),
+                                                            borderColor = palette.border.copy(alpha = 0.6f),
+                                                            badgeColor = palette.fgMuted,
+                                                            rightBadgeText = archivedTask.projects.firstOrNull()?.let { "+$it" }
+                                                        )
+                                                        AsciiBoxBodyRow(
+                                                            text = "[x] ${archivedTask.description.ifEmpty { entry.rawLine }}",
+                                                            textColor = palette.fgMuted,
+                                                            borderColor = palette.border.copy(alpha = 0.6f),
+                                                            fontSizeSp = (fontScaleSp - 1).coerceAtLeast(12),
+                                                            strikethrough = true
+                                                        )
+                                                        AsciiHorizontalBorder(color = palette.border.copy(alpha = 0.6f))
+                                                    }
                                                 }
                                                 is TaskListEntry.TaskRow -> {
                                                     val task = entry.task
                                                     val rowKey = entry.listKey
+                                                    val swipeLeftMode = settings.swipeLeftAction
+                                                    val allowEndToStart = task.isCompleted || swipeLeftMode != SwipeLeftAction.OFF
+
                                                     val dismissState = rememberSwipeToDismissBoxState(
                                                         confirmValueChange = { targetValue ->
                                                             when (targetValue) {
@@ -902,14 +1117,29 @@ fun MainScreen(
                                                                     false
                                                                 }
                                                                 SwipeToDismissBoxValue.EndToStart -> {
-                                                                    if (!task.isCompleted) {
-                                                                        haptics.confirm()
-                                                                        viewModel.bumpTaskDueDateByOneDay(task)
-                                                                        false
-                                                                    } else {
+                                                                    if (task.isCompleted) {
                                                                         haptics.confirm()
                                                                         viewModel.archiveSingleCompletedTask(task)
                                                                         true
+                                                                    } else {
+                                                                        when (swipeLeftMode) {
+                                                                            SwipeLeftAction.BUMP_TOMORROW -> {
+                                                                                haptics.confirm()
+                                                                                viewModel.bumpTaskDueDateByOneDay(task)
+                                                                                false
+                                                                            }
+                                                                            SwipeLeftAction.SNOOZE_1H -> {
+                                                                                haptics.confirm()
+                                                                                viewModel.snoozeTaskByPreset(task, "1h")
+                                                                                false
+                                                                            }
+                                                                            SwipeLeftAction.DELETE -> {
+                                                                                haptics.reject()
+                                                                                viewModel.deleteTask(task)
+                                                                                true
+                                                                            }
+                                                                            SwipeLeftAction.OFF -> false
+                                                                        }
                                                                     }
                                                                 }
                                                                 SwipeToDismissBoxValue.Settled -> false
@@ -919,19 +1149,29 @@ fun MainScreen(
 
                                                     SwipeToDismissBox(
                                                         state = dismissState,
+                                                        enableDismissFromEndToStart = allowEndToStart,
                                                         backgroundContent = {
                                                             val dir = dismissState.dismissDirection
                                                             val bgText = when (dir) {
                                                                 SwipeToDismissBoxValue.StartToEnd ->
                                                                     if (task.isCompleted) "| [< Reopen] >>>" else "| [x Done] >>>"
-                                                                SwipeToDismissBoxValue.EndToStart ->
-                                                                    if (task.isCompleted) "<<< [x Archive] |" else "<<< [+1d Tomorrow] |"
+                                                                SwipeToDismissBoxValue.EndToStart -> when {
+                                                                    task.isCompleted -> "<<< [x Archive] |"
+                                                                    swipeLeftMode == SwipeLeftAction.BUMP_TOMORROW -> "<<< [+1d Tomorrow] |"
+                                                                    swipeLeftMode == SwipeLeftAction.SNOOZE_1H -> "<<< [zZ Snooze 1h] |"
+                                                                    swipeLeftMode == SwipeLeftAction.DELETE -> "<<< [X Delete] |"
+                                                                    else -> ""
+                                                                }
                                                                 else -> ""
                                                             }
                                                             val bgColor = when (dir) {
                                                                 SwipeToDismissBoxValue.StartToEnd -> palette.reminder
-                                                                SwipeToDismissBoxValue.EndToStart ->
-                                                                    if (task.isCompleted) palette.contextTag else palette.priorityB
+                                                                SwipeToDismissBoxValue.EndToStart -> when {
+                                                                    task.isCompleted -> palette.contextTag
+                                                                    swipeLeftMode == SwipeLeftAction.DELETE -> palette.priorityA
+                                                                    swipeLeftMode == SwipeLeftAction.SNOOZE_1H -> palette.project
+                                                                    else -> palette.priorityB
+                                                                }
                                                                 else -> palette.fgMuted
                                                             }
                                                             val align = when (dir) {
@@ -961,6 +1201,8 @@ fun MainScreen(
                                                                 fontSizeSp = fontScaleSp,
                                                                 isCompletingFlash = rowKey in completingFlashKeys,
                                                                 isTriageExpanded = expandedTriageKey == rowKey,
+                                                                snoozedUntilEpochMs = activeSnoozes[task.stableId],
+                                                                searchQuery = searchQuery,
                                                                 onToggleDone = { toggleTaskCompletionWithFlash(task) },
                                                                 onTapTask = {
                                                                     expandedTriageKey = null
@@ -994,6 +1236,9 @@ fun MainScreen(
                                                                     expandedTriageKey = null
                                                                     haptics.tap()
                                                                     viewModel.openLinkedNoteByName(noteRef)
+                                                                },
+                                                                onCancelSnooze = {
+                                                                    viewModel.cancelSnoozeForTask(task)
                                                                 }
                                                             )
                                                         }
@@ -1006,6 +1251,11 @@ fun MainScreen(
                             }
 
                             if (statusBanner != null) {
+                                val undoLabel = when {
+                                    !showBannerUndo || undoStackSize == 0 -> "[X]"
+                                    undoStackSize > 1 -> "[< Undo ($undoStackSize)]"
+                                    else -> "[< Undo]"
+                                }
                                 Column(
                                     modifier = Modifier
                                         .align(Alignment.BottomStart)
@@ -1015,14 +1265,14 @@ fun MainScreen(
                                     AsciiHorizontalBorder()
                                     AsciiBoxLeftRightRow(
                                         left = statusBanner,
-                                        right = if (undoSnapshot != null) "[< Undo]" else "[X]",
+                                        right = undoLabel,
                                         leftColor = palette.reminder,
                                         rightColor = palette.project,
                                         fontSizeSp = (fontScaleSp - 2).coerceAtLeast(11),
                                         boldRight = true,
                                         onClick = {
                                             haptics.confirm()
-                                            if (undoSnapshot != null) {
+                                            if (showBannerUndo && undoStackSize > 0) {
                                                 viewModel.performUndo()
                                             } else {
                                                 viewModel.clearStatus()
@@ -1043,7 +1293,7 @@ fun MainScreen(
                     }
 
                     1 -> {
-                        // TAB 1: LAZY STAGGERED MARKDOWN NOTES BOARD
+                        // TAB 1: LAZY STAGGERED MARKDOWN & PLAIN-TEXT NOTES BOARD
                         Box(modifier = Modifier.fillMaxSize()) {
                             Column(
                                 modifier = Modifier
@@ -1190,13 +1440,13 @@ fun MainScreen(
                                         AsciiTitledTopBorder(
                                             badgeText = "NOTES BOARD EMPTY",
                                             badgeColor = palette.project,
-                                            rightBadgeText = ".md"
+                                            rightBadgeText = ".md / .txt"
                                         )
                                         AsciiBoxBodyRow(
                                             text = if (searchQuery.isNotBlank()) {
-                                                "No Markdown notes matching \"$searchQuery\""
+                                                "No notes matching \"$searchQuery\""
                                             } else {
-                                                "No Markdown (.md) notes on the board yet."
+                                                "No notes (.md / .txt) on the board yet."
                                             },
                                             textColor = palette.fgMuted,
                                             fontSizeSp = (fontScaleSp - 1).coerceAtLeast(12)
@@ -1236,6 +1486,7 @@ fun MainScreen(
                                                 fontSizeSp = cardFontSize,
                                                 maxHalfScreenVisualLines = 14,
                                                 backlinkCount = noteBacklinkCounts[note.filename.lowercase()] ?: 0,
+                                                searchQuery = searchQuery,
                                                 onTapCard = {
                                                     haptics.tap()
                                                     viewModel.openNoteInPopup(note, startInEditMode = false)
@@ -1251,6 +1502,11 @@ fun MainScreen(
                             }
 
                             if (statusBanner != null) {
+                                val undoLabel = when {
+                                    !showBannerUndo || undoStackSize == 0 -> "[X]"
+                                    undoStackSize > 1 -> "[< Undo ($undoStackSize)]"
+                                    else -> "[< Undo]"
+                                }
                                 Column(
                                     modifier = Modifier
                                         .align(Alignment.BottomStart)
@@ -1260,14 +1516,14 @@ fun MainScreen(
                                     AsciiHorizontalBorder()
                                     AsciiBoxLeftRightRow(
                                         left = statusBanner,
-                                        right = if (undoSnapshot != null) "[< Undo]" else "[X]",
+                                        right = undoLabel,
                                         leftColor = palette.reminder,
                                         rightColor = palette.project,
                                         fontSizeSp = (fontScaleSp - 2).coerceAtLeast(11),
                                         boldRight = true,
                                         onClick = {
                                             haptics.confirm()
-                                            if (undoSnapshot != null) {
+                                            if (showBannerUndo && undoStackSize > 0) {
                                                 viewModel.performUndo()
                                             } else {
                                                 viewModel.clearStatus()
@@ -1299,6 +1555,7 @@ fun MainScreen(
                             permissionDiagnostics = uiState.permissionDiagnostics,
                             backupCount = backupCount,
                             completedCount = tasks.count { !it.isBlankOrComment && it.isCompleted },
+                            conflictCount = conflictSnapshots.size,
                             onUpdateSettings = { viewModel.updateSettings(it) },
                             onSyncAllToGoogleCalendar = {
                                 if (viewModel.gcalManager.hasCalendarPermissions()) {
@@ -1332,6 +1589,9 @@ fun MainScreen(
                             },
                             onEditRulesFile = { viewModel.openRawEditor("rules") },
                             onEditRawTodoFile = { viewModel.openRawEditor("todo") },
+                            onOpenConflicts = {
+                                conflictSnapshots.firstOrNull()?.let { viewModel.openConflictViewer(it) }
+                            },
                             onArchiveCompletedTasks = {
                                 haptics.confirm()
                                 viewModel.archiveAllCompletedTasks()
@@ -1408,12 +1668,29 @@ fun MainScreen(
         // =====================================================================
         // MODAL OVERLAYS
         // =====================================================================
+        if (uiState.viewingConflict != null) {
+            val snap = uiState.viewingConflict!!
+            ConflictViewerDialog(
+                snapshot = snap,
+                fontSizeSp = fontScaleSp,
+                onOpenRawTodo = {
+                    viewModel.closeConflictViewer()
+                    viewModel.openRawEditor("todo")
+                },
+                onMarkResolved = {
+                    haptics.confirm()
+                    viewModel.resolveConflict(snap.filename)
+                },
+                onDismiss = { viewModel.closeConflictViewer() }
+            )
+        }
+
         if (uiState.rawEditorKind != null) {
             val isRules = uiState.rawEditorKind == "rules"
             RawTextEditorDialog(
                 titleBadge = if (isRules) "~ tick.rules.txt" else "# RAW todo.txt",
                 subtitleHint = if (isRules) {
-                    "Customize time defaults (morning/eod) & keyword -> +project / @context rules."
+                    "Customize time defaults (morning/eod/daily_digest) & keyword -> +project / @context rules."
                 } else {
                     "Direct plain-text todo.txt editor -- one task per line."
                 },
@@ -1439,8 +1716,9 @@ fun MainScreen(
                 if (isNewNoteDraft) emptyList()
                 else tasks.filter { task ->
                     task.linkedNotes.any { ref ->
+                        val ext = if (ref.endsWith(".txt", ignoreCase = true)) ".txt" else ".md"
                         ref.equals(activeNoteName, ignoreCase = true) ||
-                            NotesRepository.toHumanReadableFilename(ref, ".md")
+                            NotesRepository.toHumanReadableFilename(ref, ext)
                                 .equals(activeNoteName, ignoreCase = true)
                     }
                 }
@@ -1451,14 +1729,32 @@ fun MainScreen(
                 noteEditMode = uiState.noteEditMode,
                 noteDraftName = uiState.noteDraftName,
                 noteDraftText = uiState.noteDraftText,
+                noteDraftReminders = uiState.noteDraftReminders,
                 backlinkedTasks = backlinkedTasks,
                 fontSizeSp = fontScaleSp,
                 onNoteDraftNameChange = { viewModel.updateNoteDraftName(it) },
                 onNoteDraftTextChange = { viewModel.updateNoteDraftText(it) },
+                onUpdateReminders = { viewModel.updateNoteDraftReminders(it) },
                 onSetEditMode = { viewModel.setNoteEditMode(it) },
                 onTogglePreviewCheckbox = { idx ->
                     haptics.toggle()
                     viewModel.togglePreviewNoteCheckbox(idx)
+                },
+                onPromoteChecklistItem = { itemText ->
+                    haptics.confirm()
+                    val linkName = if (isNewNoteDraft) uiState.noteDraftName.ifBlank { "note.md" } else activeNoteName
+                    viewModel.promoteNoteItemToTask(linkName, itemText)
+                },
+                onOpenWikiNote = { targetNote ->
+                    haptics.tap()
+                    viewModel.commitNoteDraftAndClose(closePopup = true)
+                    viewModel.openLinkedNoteByName(targetNote)
+                },
+                onOpenUrl = { url ->
+                    haptics.tap()
+                    runCatching {
+                        context.startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK))
+                    }
                 },
                 onTapBacklinkedTask = { linked ->
                     viewModel.commitNoteDraftAndClose(closePopup = true)
@@ -1497,6 +1793,7 @@ fun MainScreen(
                 editingTaskDraft = uiState.editingTaskDraft,
                 showDueDateWheel = showEditDueDateWheel,
                 quickTagChips = quickTagChips,
+                availableNoteNames = notes.map { it.filename },
                 defaultTimedReminder = settings.defaultTimedReminder,
                 currentNow = currentNow,
                 fontSizeSp = fontScaleSp,
@@ -1550,6 +1847,11 @@ fun MainScreen(
                 onSetShowDueDateWheel = { showAddDueDateWheel = it },
                 onLaunchVoiceInput = { launchVoiceCapture() },
                 onSubmitAndContinue = { handleSubmitSmartAdd(keepOpen = true) },
+                onSubmitBatch = {
+                    haptics.confirm()
+                    viewModel.submitBatchSmartAdd(uiState.smartInput, currentNow)
+                    focusManager.clearFocus()
+                },
                 onSubmit = { handleSubmitSmartAdd(keepOpen = false) },
                 onDismiss = { viewModel.closeAddTaskPopup() }
             )

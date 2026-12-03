@@ -35,7 +35,23 @@ jobs:
       - name: Run JUnit 5 Unit Tests (todo.txt parser, reminders, offline NLP)
         run: gradle testDebugUnitTest --stacktrace
 
+      - name: Prepare Persistent Release Keystore (if configured)
+        env:
+          TICK_KEYSTORE_BASE64: ${{ secrets.TICK_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$TICK_KEYSTORE_BASE64" ]; then
+            echo "$TICK_KEYSTORE_BASE64" | base64 -d > "${RUNNER_TEMP}/tick-release.p12"
+            echo "TICK_KEYSTORE_PATH=${RUNNER_TEMP}/tick-release.p12" >> "$GITHUB_ENV"
+            echo "Persistent release keystore configured."
+          else
+            echo "No release keystore secret set; falling back to debug signing."
+          fi
+
       - name: Assemble Signed Debug & Release APKs
+        env:
+          TICK_KEYSTORE_PASSWORD: ${{ secrets.TICK_KEYSTORE_PASSWORD }}
+          TICK_KEY_ALIAS: ${{ secrets.TICK_KEY_ALIAS }}
+          TICK_KEY_PASSWORD: ${{ secrets.TICK_KEY_PASSWORD }}
         run: gradle assembleDebug assembleRelease --stacktrace
 
       - name: Upload Signed Release APK (Ready to Install)

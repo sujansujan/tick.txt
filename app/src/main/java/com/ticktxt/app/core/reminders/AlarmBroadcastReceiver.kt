@@ -9,6 +9,7 @@ import android.content.Context
 import android.content.Intent
 import android.os.PowerManager
 import androidx.core.app.NotificationCompat
+import com.ticktxt.app.MainActivity
 import com.ticktxt.app.core.nlp.RulesEngine
 import com.ticktxt.app.core.storage.TickStorageRepository
 import com.ticktxt.app.core.todotxt.TodoParser
@@ -242,11 +243,100 @@ class AlarmBroadcastReceiver : BroadcastReceiver() {
                 snoozeStore.acknowledgeAndDismiss(taskId, rawSpec)
                 nm.cancel(notifId)
             }
+
+            ReminderScheduler.ACTION_DAILY_DIGEST -> {
+                postMorningBriefingNotification(context, nm, repo)
+                val settings = repo.loadSettings()
+                val digestTime = rules?.dailyDigestTime
+                    ?: TodoParser.parseTimeOrNull(settings.dailyDigestTime)
+                    ?: java.time.LocalTime.of(8, 30)
+                val enabled = settings.dailyDigestEnabled || rules?.dailyDigestTime != null
+                ReminderScheduler(context).scheduleDailyDigest(enabled, digestTime, ZonedDateTime.now())
+            }
+
+            ReminderScheduler.ACTION_MIDNIGHT_ROLLOVER -> {
+                TickAsciiWidgetProvider.refreshAllWidgets(context)
+                ReminderScheduler(context).scheduleMidnightRollover(ZonedDateTime.now())
+            }
         }
+    }
+
+    private fun postMorningBriefingNotification(
+        context: Context,
+        nm: NotificationManager,
+        repo: TickStorageRepository
+    ) {
+        ensureDigestChannel(nm)
+        val today = LocalDate.now()
+        val tasks = repo.loadTasks().filter { !it.isBlankOrComment && !it.isCompleted }
+        val overdue = tasks.filter { it.dueDate != null && it.dueDate!!.isBefore(today) }
+        val dueToday = tasks.filter { it.dueDate == today }
+        val topPriA = tasks.filter { it.priority == 'A' && it !in overdue && it !in dueToday }
+
+        if (overdue.isEmpty() && dueToday.isEmpty() && topPriA.isEmpty()) return
+
+        val asciiBrief = buildString {
+            appendLine("+--[MORNING BRIEFING $today]--+")
+            if (overdue.isNotEmpty()) appendLine("| ! OVERDUE: ${overdue.size}")
+            if (dueToday.isNotEmpty()) appendLine("| * TODAY  : ${dueToday.size}")
+            val highlights = (overdue + dueToday + topPriA).distinct().take(5)
+            highlights.forEach { t ->
+                val pri = t.priority?.let { "($it) " } ?: ""
+                val badge = if (t.dueDate != null && t.dueDate!!.isBefore(today)) "[!late] " else ""
+                appendLine("| [ ] $badge$pri${t.description.take(28)}")
+            }
+            append("+--------------------------------+")
+        }
+
+        val openIntent = Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_CLEAR_TOP
+        }
+        val openPi = PendingIntent.getActivity(
+            context,
+            900201,
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+
+        val summaryTitle = buildString {
+            append("[tick.txt] ")
+            if (dueToday.isNotEmpty()) append("${dueToday.size} today")
+            if (overdue.isNotEmpty()) {
+                if (dueToday.isNotEmpty()) append(" · ")
+                append("${overdue.size} overdue")
+            }
+            if (dueToday.isEmpty() && overdue.isEmpty()) append("${topPriA.size} (A) priority")
+        }
+
+        val notif = NotificationCompat.Builder(context, DIGEST_CHANNEL_ID)
+            .setSmallIcon(android.R.drawable.ic_popup_reminder)
+            .setContentTitle(summaryTitle)
+            .setContentText((dueToday + overdue + topPriA).firstOrNull()?.description ?: "Open tick.txt")
+            .setStyle(NotificationCompat.BigTextStyle().bigText(asciiBrief))
+            .setPriority(NotificationCompat.PRIORITY_DEFAULT)
+            .setCategory(NotificationCompat.CATEGORY_REMINDER)
+            .setAutoCancel(true)
+            .setContentIntent(openPi)
+            .build()
+
+        nm.notify(DIGEST_NOTIF_ID, notif)
     }
 
     companion object {
         const val CHANNEL_ID = "tick_tray_on_dismiss_channel_v6"
+        const val DIGEST_CHANNEL_ID = "tick_daily_digest_channel_v1"
+        private const val DIGEST_NOTIF_ID = 900200
+
+        fun ensureDigestChannel(nm: NotificationManager) {
+            val channel = NotificationChannel(
+                DIGEST_CHANNEL_ID,
+                "tick.txt Morning Briefing",
+                NotificationManager.IMPORTANCE_DEFAULT
+            ).apply {
+                description = "Optional daily ASCII summary of today's due and overdue tasks"
+            }
+            nm.createNotificationChannel(channel)
+        }
 
         fun ensureChannel(
             context: Context,

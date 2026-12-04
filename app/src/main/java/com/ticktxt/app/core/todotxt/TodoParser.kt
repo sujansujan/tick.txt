@@ -21,7 +21,14 @@ object TodoParser {
     private val DATE_REGEX = Regex("^\\d{4}-\\d{2}-\\d{2}$")
     private val PRIORITY_REGEX = Regex("^\\(([A-Z])\\)$")
     private val KEY_VALUE_REGEX = Regex("^([A-Za-z][A-Za-z0-9_-]*):([^\\s:]+.*)$")
-    private val URL_SCHEMES = setOf("http", "https", "mailto", "ftp", "file", "tel", "geo")
+    private val URL_SCHEMES = setOf(
+        "http", "https", "mailto", "ftp", "file", "tel", "geo", "ssh", "git", "data", "ws", "wss"
+    )
+    private val PROSE_COLON_PREFIXES = setOf(
+        "re", "fw", "fwd", "cc", "bcc", "vs", "eg", "ie", "nb", "ps", "tl"
+    )
+    private val NOTE_FILE_EXTENSIONS = setOf(".md", ".txt", ".org", ".rst")
+    private val TRAILING_TAG_PUNCT = charArrayOf(',', '.', ';', ':', '!', '?', ')', ']', '}')
 
     fun parseDateOrNull(text: String): LocalDate? {
         if (!DATE_REGEX.matches(text)) return null
@@ -43,7 +50,7 @@ object TodoParser {
 
     fun parseLine(rawLine: String, lineNumber: Int = 1): TodoTask {
         val stripped = rawLine.trimEnd('\r', '\n')
-        if (stripped.isBlank()) {
+        if (stripped.isBlank() || stripped.trimStart().startsWith("#")) {
             return TodoTask(lineNumber = lineNumber, rawLine = stripped)
         }
 
@@ -62,12 +69,27 @@ object TodoParser {
         if (tokens[idx] == "x" && stripped.startsWith("x ")) {
             isCompleted = true
             idx++
+            // Compatibility with third-party clients (Simpletask/Sleek): `x (A) YYYY-MM-DD ...`
+            if (idx < tokens.size) {
+                val priBeforeDate = PRIORITY_REGEX.matchEntire(tokens[idx])
+                if (priBeforeDate != null) {
+                    priority = priBeforeDate.groupValues[1][0]
+                    idx++
+                }
+            }
             // Check for completion date (and optional creation date after it)
             if (idx < tokens.size) {
                 val firstDate = parseDateOrNull(tokens[idx])
                 if (firstDate != null) {
                     completionDate = firstDate
                     idx++
+                    if (idx < tokens.size) {
+                        val priBetweenDates = if (priority == null) PRIORITY_REGEX.matchEntire(tokens[idx]) else null
+                        if (priBetweenDates != null) {
+                            priority = priBetweenDates.groupValues[1][0]
+                            idx++
+                        }
+                    }
                     if (idx < tokens.size) {
                         val secondDate = parseDateOrNull(tokens[idx])
                         if (secondDate != null) {
@@ -112,18 +134,37 @@ object TodoParser {
         )
     }
 
+    private fun stripTrailingPunctuation(token: String): String =
+        token.trimEnd(*TRAILING_TAG_PUNCT)
+
     fun classifyBodyToken(token: String): RawToken {
-        if (token.length > 1 && token.startsWith("+") && !token.substring(1).startsWith("+")) {
-            return RawToken.Project(name = token.substring(1), rawText = token)
+        val cleaned = stripTrailingPunctuation(token)
+        if (cleaned.length > 1 && cleaned.startsWith("+") && !cleaned.substring(1).startsWith("+")) {
+            val projName = cleaned.substring(1)
+            // Guard against numeric expressions/phone numbers like `+1`, `+50%`, `+9779801234567`
+            if (projName.any { it.isLetter() }) {
+                return RawToken.Project(name = projName, rawText = token)
+            }
         }
-        if (token.length > 1 && token.startsWith("@") && !token.substring(1).startsWith("@")) {
-            return RawToken.ContextTag(name = token.substring(1), rawText = token)
+        if (cleaned.length > 1 && cleaned.startsWith("@") && !cleaned.substring(1).startsWith("@")) {
+            val ctxName = cleaned.substring(1)
+            // Guard against bare times/numbers like `@14:00` or `@123`
+            if (ctxName.any { it.isLetter() }) {
+                return RawToken.ContextTag(name = ctxName, rawText = token)
+            }
         }
-        val kvMatch = KEY_VALUE_REGEX.matchEntire(token)
+        val kvMatch = KEY_VALUE_REGEX.matchEntire(cleaned)
         if (kvMatch != null) {
             val key = kvMatch.groupValues[1]
+            val keyLower = key.lowercase()
             val value = kvMatch.groupValues[2]
-            if (key.lowercase() !in URL_SCHEMES && !value.startsWith("//")) {
+            val isUrl = keyLower in URL_SCHEMES || value.startsWith("//")
+            val isProsePrefix = keyLower in PROSE_COLON_PREFIXES
+            val isUnknownMultiColon = keyLower !in TodoTask.KNOWN_METADATA_KEYS && ':' in value
+            val isNonFileNote = keyLower == "note" &&
+                '/' !in value &&
+                NOTE_FILE_EXTENSIONS.none { ext -> value.endsWith(ext, ignoreCase = true) }
+            if (!isUrl && !isProsePrefix && !isUnknownMultiColon && !isNonFileNote) {
                 return RawToken.KeyValue(key = key, value = value, rawText = token)
             }
         }
@@ -177,7 +218,7 @@ object TodoParser {
         val updated = mutableListOf<RawToken>()
         var replaced = false
         for (token in task.bodyTokens) {
-            if (token is RawToken.KeyValue && token.key == key) {
+            if (token is RawToken.KeyValue && token.key.equals(key, ignoreCase = true)) {
                 if (!replaced && newValue != null) {
                     updated.add(RawToken.KeyValue(key, newValue))
                     replaced = true
@@ -196,7 +237,7 @@ object TodoParser {
      * Replaces all multi-value tags for `key` (such as `rem:`) with `newValues`.
      */
     fun withReplacedMultiTag(task: TodoTask, key: String, newValues: List<String>): TodoTask {
-        val filtered = task.bodyTokens.filterNot { it is RawToken.KeyValue && it.key == key }.toMutableList()
+        val filtered = task.bodyTokens.filterNot { it is RawToken.KeyValue && it.key.equals(key, ignoreCase = true) }.toMutableList()
         for (v in newValues) {
             filtered.add(RawToken.KeyValue(key, v))
         }
@@ -214,7 +255,7 @@ object TodoParser {
         if (task.isCompleted) return task to null
         val newTokens = task.bodyTokens.toMutableList()
         if (task.priority != null) {
-            newTokens.removeAll { it is RawToken.KeyValue && it.key == "pri" }
+            newTokens.removeAll { it is RawToken.KeyValue && it.key.equals("pri", ignoreCase = true) }
             newTokens.add(RawToken.KeyValue("pri", task.priority.toString()))
         }
         val completedTask = task.copy(
@@ -238,7 +279,7 @@ object TodoParser {
             null
         }
         val restoredPriority = task.priority ?: parsedPriFromTag
-        val cleanedTokens = task.bodyTokens.filterNot { it is RawToken.KeyValue && it.key == "pri" }
+        val cleanedTokens = task.bodyTokens.filterNot { it is RawToken.KeyValue && it.key.equals("pri", ignoreCase = true) }
         return task.copy(
             isCompleted = false,
             priority = restoredPriority,

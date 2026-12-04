@@ -6,6 +6,7 @@ import java.time.LocalDate
 import java.time.LocalDateTime
 import java.time.LocalTime
 import java.time.temporal.TemporalAdjusters
+import java.util.Locale
 import kotlin.math.roundToLong
 
 /**
@@ -28,20 +29,42 @@ import kotlin.math.roundToLong
 object SmartAddParser {
 
     private val WEEKDAY_MAP = mapOf(
-        "monday" to DayOfWeek.MONDAY, "mon" to DayOfWeek.MONDAY,
+        "monday" to DayOfWeek.MONDAY, "mon" to DayOfWeek.MONDAY, "mnday" to DayOfWeek.MONDAY,
         "tuesday" to DayOfWeek.TUESDAY, "tue" to DayOfWeek.TUESDAY, "tues" to DayOfWeek.TUESDAY,
+        "tuesdy" to DayOfWeek.TUESDAY, "tuesay" to DayOfWeek.TUESDAY,
         "wednesday" to DayOfWeek.WEDNESDAY, "wed" to DayOfWeek.WEDNESDAY,
+        "wensday" to DayOfWeek.WEDNESDAY, "wednsday" to DayOfWeek.WEDNESDAY, "wednesdy" to DayOfWeek.WEDNESDAY,
         "thursday" to DayOfWeek.THURSDAY, "thu" to DayOfWeek.THURSDAY, "thurs" to DayOfWeek.THURSDAY,
-        "friday" to DayOfWeek.FRIDAY, "fri" to DayOfWeek.FRIDAY,
+        "thrusday" to DayOfWeek.THURSDAY, "thurday" to DayOfWeek.THURSDAY, "thursdy" to DayOfWeek.THURSDAY,
+        "friday" to DayOfWeek.FRIDAY, "fri" to DayOfWeek.FRIDAY, "fridy" to DayOfWeek.FRIDAY,
         "saturday" to DayOfWeek.SATURDAY, "sat" to DayOfWeek.SATURDAY,
-        "sunday" to DayOfWeek.SUNDAY, "sun" to DayOfWeek.SUNDAY
+        "saterday" to DayOfWeek.SATURDAY, "saturdy" to DayOfWeek.SATURDAY,
+        "sunday" to DayOfWeek.SUNDAY, "sun" to DayOfWeek.SUNDAY, "sundy" to DayOfWeek.SUNDAY
+    )
+
+    private val WEEKDAY_SHORT_CODE = mapOf(
+        DayOfWeek.MONDAY to "mon",
+        DayOfWeek.TUESDAY to "tue",
+        DayOfWeek.WEDNESDAY to "wed",
+        DayOfWeek.THURSDAY to "thu",
+        DayOfWeek.FRIDAY to "fri",
+        DayOfWeek.SATURDAY to "sat",
+        DayOfWeek.SUNDAY to "sun"
     )
 
     private val MONTH_MAP = mapOf(
-        "january" to 1, "jan" to 1, "february" to 2, "feb" to 2, "march" to 3, "mar" to 3,
-        "april" to 4, "apr" to 4, "may" to 5, "june" to 6, "jun" to 6,
-        "july" to 7, "jul" to 7, "august" to 8, "aug" to 8, "september" to 9, "sep" to 9, "sept" to 9,
-        "october" to 10, "oct" to 10, "november" to 11, "nov" to 11, "december" to 12, "dec" to 12
+        "january" to 1, "jan" to 1, "januray" to 1,
+        "february" to 2, "feb" to 2, "febuary" to 2, "feburary" to 2,
+        "march" to 3, "mar" to 3,
+        "april" to 4, "apr" to 4, "apirl" to 4,
+        "may" to 5,
+        "june" to 6, "jun" to 6,
+        "july" to 7, "jul" to 7,
+        "august" to 8, "aug" to 8, "augst" to 8,
+        "september" to 9, "sep" to 9, "sept" to 9, "septmber" to 9,
+        "october" to 10, "oct" to 10, "octber" to 10,
+        "november" to 11, "nov" to 11, "novmber" to 11,
+        "december" to 12, "dec" to 12, "decmber" to 12
     )
 
     private val WORD_NUMBER_MAP = mapOf(
@@ -52,10 +75,10 @@ object SmartAddParser {
     )
 
     private const val WEEKDAY_ALT =
-        "monday|tuesday|wednesday|thursday|friday|saturday|sunday|mon|tue|tues|wed|thu|thurs|fri|sat|sun"
+        "monday|tuesday|wednesday|thursday|friday|saturday|sunday|mnday|tuesdy|tuesay|wensday|wednsday|wednesdy|thrusday|thurday|thursdy|fridy|saterday|saturdy|sundy|mon|tue|tues|wed|thu|thurs|fri|sat|sun"
 
     private const val MONTH_ALT =
-        "jan(?:uary)?|feb(?:ruary)?|mar(?:ch)?|apr(?:il)?|may|jun(?:e)?|jul(?:y)?|aug(?:ust)?|sep(?:t(?:ember)?)?|oct(?:ober)?|nov(?:ember)?|dec(?:ember)?"
+        "jan(?:uary|uray)?|feb(?:ruary|uary|urary)?|mar(?:ch)?|apr(?:il)?|apirl|may|jun(?:e)?|jul(?:y)?|aug(?:ust|st)?|sep(?:t(?:ember|mber)?)?|oct(?:ober|ber)?|nov(?:ember|mber)?|dec(?:ember|mber)?"
 
     private const val WORD_NUM_ALT =
         "a|an|one|two|three|four|five|six|seven|eight|nine|ten|eleven|twelve|fifteen|twenty|thirty|forty-five|forty|sixty"
@@ -67,29 +90,51 @@ object SmartAddParser {
         1 to 2, 1 to 3, 2 to 3, 1 to 4, 3 to 4, 1 to 8, 3 to 8, 5 to 8, 7 to 8
     )
 
+    // Guard bare ratios/ratings/24-7 from being misparsed as slash dates when no date preposition/year is given
+    private val NON_DATE_RATIOS = setOf(
+        24 to 7, 16 to 9, 16 to 10, 4 to 3, 21 to 9, 9 to 16,
+        10 to 10, 9 to 10, 8 to 10, 7 to 10, 5 to 5, 4 to 5
+    )
+
+    private val MDY_COUNTRIES = setOf("US", "PH", "FM", "MH", "PW")
+
     // Pre-compiled regexes hoisted out of `parse()` so live keystroke parsing allocates zero Pattern objects
+    private val RX_URL = Regex("\\b(?:https?|ftp|mailto|file|tel):[^\\s]+", RegexOption.IGNORE_CASE)
+    private val RX_BACKTICK_ESCAPE = Regex("`([^`]+)`")
     private val RX_PROTECTED = Regex("\"[^\"]+\"|\\b[A-Za-z]+'s\\b|\\b(?:May|March)\\s+(?:I|we|you|madness)\\b", RegexOption.IGNORE_CASE)
     private val RX_EXPLICIT_PRI = Regex("^\\s*\\(([A-Z])\\)(?=\\s|$)")
-    private val RX_EXPLICIT_PROJ = Regex("(?<=^|\\s)\\+([A-Za-z0-9_-]+)(?=\\s|$)")
-    private val RX_EXPLICIT_CTX = Regex("(?<=^|\\s)@([A-Za-z0-9_-]+)(?=\\s|$)")
+    private val RX_EXPLICIT_PROJ = Regex("(?<=^|\\s)\\+([A-Za-z0-9_-]*[A-Za-z][A-Za-z0-9_-]*)(?=\\s|$)")
+    private val RX_EXPLICIT_CTX = Regex("(?<=^|\\s)@([A-Za-z0-9_-]*[A-Za-z][A-Za-z0-9_-]*)(?=\\s|$)")
     private val RX_EXPLICIT_KV = Regex("(?<=^|\\s)([A-Za-z][A-Za-z0-9_-]*):([^\\s:]+[^\\s]*)(?=\\s|$)")
     private val RX_LEADING_REM = Regex("^\\s*(?:please\\s+)?(alarm|remind|notify|remember)(?:\\s+me)?\\s+to\\b", RegexOption.IGNORE_CASE)
+    private val RX_LEADING_REM_DEFERRED = Regex("^\\s*(?:please\\s+)?(alarm|remind|notify)\\s+me(?=\\s+(?:in|after|at|on|by|before|tomorrow|tmr|tmrw|tommorow|tommorrow|tomorow|today|tdy|tonight|next|this|$WEEKDAY_ALT)\\b)", RegexOption.IGNORE_CASE)
     private val RX_NO_REM = Regex("\\b(?:don't|do not|no)\\s+remind(?:\\s+me)?\\b", RegexOption.IGNORE_CASE)
+    private val RX_SILENT_REM = Regex("\\b(?:silent(?:ly)?\\s+remind(?:er|\\s+me)?|quiet\\s+remind(?:er)?)\\b", RegexOption.IGNORE_CASE)
+    private val RX_REPEAT_ALARM = Regex("\\b(?:repeating\\s+alarm|nag(?:\\s+me)?(?:\\s+every\\s+min(?:ute)?)?)\\b", RegexOption.IGNORE_CASE)
+    private val RX_WAKE_ALARM = Regex("\\b(?:set\\s+(?:an?\\s+)?alarm(?:\\s+(?:for|at))?|wake\\s+me(?:\\s+up)?(?:\\s+at)?)\\s+(\\d{1,2})(?:[:.](\\d{2}))?\\s*(a\\.?m\\.?|p\\.?m\\.?|a|p)?\\b", RegexOption.IGNORE_CASE)
     private val RX_REM_BEFORE = Regex("\\b(alarm|remind(?:\\s+me)?|notify(?:\\s+me)?|notification)\\s+(\\d+(?:\\.\\d+)?)\\s*(min(?:ute)?s?|m|hr?s?|hours?|h|days?|d|weeks?|w)\\s+before\\b", RegexOption.IGNORE_CASE)
     private val RX_REM_DAY_BEFORE = Regex("\\b(alarm|remind(?:\\s+me)?|notify(?:\\s+me)?)\\s+the\\s+day\\s+before\\b", RegexOption.IGNORE_CASE)
     private val RX_REM_AT = Regex("\\b(alarm|remind(?:\\s+me)?|notify(?:\\s+me)?)\\s+at\\s+(\\d{1,2})(?:[:.](\\d{2}))?\\s*(a\\.?m\\.?|p\\.?m\\.?|a|p)?\\b", RegexOption.IGNORE_CASE)
+    private val RX_REC_EOM = Regex("\\b(?:(?:strictly\\s+)?every\\s+(?:end\\s+of\\s+(?:the\\s+)?month|eom)|last\\s+day\\s+of\\s+every\\s+month)\\b", RegexOption.IGNORE_CASE)
+    private val RX_REC_ORDINAL_DOW = Regex("\\b(?:every\\s+)?(1st|first|2nd|second|3rd|third|4th|fourth|last)\\s+($WEEKDAY_ALT)\\s+of\\s+every\\s+month\\b|\\bevery\\s+(1st|first|2nd|second|3rd|third|4th|fourth|last)\\s+($WEEKDAY_ALT)\\b", RegexOption.IGNORE_CASE)
+    private val RX_REC_MULTI_WEEKDAY = Regex("\\bevery\\s+($WEEKDAY_ALT)(?:\\s*(?:,|\\band\\b)\\s*($WEEKDAY_ALT))+\\b", RegexOption.IGNORE_CASE)
+    private val RX_WEEKDAY_TOKEN = Regex("\\b($WEEKDAY_ALT)\\b", RegexOption.IGNORE_CASE)
+    private val RX_REC_EVERY_OTHER = Regex("\\b(strictly\\s+)?every\\s+other\\s+(day|week|month|year|$WEEKDAY_ALT)\\b", RegexOption.IGNORE_CASE)
+    private val RX_REC_SHORTHAND = Regex("\\b(strictly\\s+)?(biweekly|bi-weekly|fortnightly|quarterly|annually)\\b", RegexOption.IGNORE_CASE)
+    private val RX_REC_DOM_MONTHLY = Regex("\\b(?:on\\s+)?the\\s+(\\d{1,2})(?:st|nd|rd|th)\\s+of\\s+every\\s+month\\b", RegexOption.IGNORE_CASE)
     private val RX_REC_WEEKDAYS = Regex("\\b(?:every\\s+weekday|on\\s+weekdays|weekdays)\\b", RegexOption.IGNORE_CASE)
-    private val RX_REC_PERIODIC = Regex("\\b(?:every\\s+(\\d+)\\s+(day|week|month|year)s?|every\\s+(day|week|month|year)|daily|weekly|monthly|yearly)(?:\\s+on\\s+the\\s+(\\d{1,2})(?:st|nd|rd|th)?)?\\b", RegexOption.IGNORE_CASE)
-    private val RX_REC_WEEKDAY = Regex("\\bevery\\s+($WEEKDAY_ALT)\\b", RegexOption.IGNORE_CASE)
-    private val RX_DEFER = Regex("\\b(?:starting|defer(?:\\s+until|\\s+to)?)\\s+(?:(next|this)\\s+)?(today|tomorrow|tmr|tmrw|next\\s+week|next\\s+month|\\d{4}-\\d{2}-\\d{2}|$WEEKDAY_ALT)\\b", RegexOption.IGNORE_CASE)
+    private val RX_REC_PERIODIC = Regex("\\b(strictly\\s+)?(?:every\\s+(\\d+)\\s+(day|week|month|year)s?|every\\s+(day|week|month|year)|daily|weekly|monthly|yearly)(?:\\s+on\\s+the\\s+(\\d{1,2})(?:st|nd|rd|th)?)?\\b", RegexOption.IGNORE_CASE)
+    private val RX_REC_WEEKDAY = Regex("\\b(strictly\\s+)?every\\s+($WEEKDAY_ALT)\\b", RegexOption.IGNORE_CASE)
+    private val RX_DEFER = Regex("\\b(?:starting|defer(?:\\s+until|\\s+to)?|hide\\s+until|wait\\s+until|not\\s+before|snooze\\s+until)\\s+(?:(next|this)\\s+)?(today|tomorrow|tmr|tmrw|tommorow|tommorrow|tomorow|next\\s+week|next\\s+month|\\d{4}-\\d{2}-\\d{2}|(?:$MONTH_ALT)[\\s-]+\\d{1,2}(?:st|nd|rd|th)?|\\d{1,2}(?:st|nd|rd|th)?[\\s-]+(?:$MONTH_ALT)|$WEEKDAY_ALT)\\b", RegexOption.IGNORE_CASE)
     private val RX_ISO_DATE_ONLY = Regex("\\d{4}-\\d{2}-\\d{2}")
-    private val RX_RANGE_MERIDIEM = Regex("\\b(?:from\\s+)?(\\d{1,2})(?:[:.](\\d{2}))?\\s*(a\\.?m\\.?|p\\.?m\\.?)?\\s*(?:to|-)\\s*(\\d{1,2})(?:[:.](\\d{2}))?\\s*(a\\.?m\\.?|p\\.?m\\.?)\\b", RegexOption.IGNORE_CASE)
-    private val RX_RANGE_24H = Regex("\\b(?:from\\s+)?(\\d{1,2}):([0-5]\\d)\\s*(?:to|-)\\s*(\\d{1,2}):([0-5]\\d)\\b", RegexOption.IGNORE_CASE)
+    private val RX_RANGE_MERIDIEM = Regex("\\b(from\\s+|between\\s+)?(\\d{1,2})(?:[:.](\\d{2}))?\\s*(a\\.?m\\.?|p\\.?m\\.?)?\\s*(to|until|and|-)\\s*(\\d{1,2})(?:[:.](\\d{2}))?\\s*(a\\.?m\\.?|p\\.?m\\.?)\\b", RegexOption.IGNORE_CASE)
+    private val RX_RANGE_24H = Regex("\\b(from\\s+|between\\s+)?(\\d{1,2}):([0-5]\\d)\\s*(to|until|and|-)\\s*(\\d{1,2}):([0-5]\\d)\\b", RegexOption.IGNORE_CASE)
     private val RX_DURATION = Regex("\\bfor\\s+(?:half\\s+an?\\s+hour|(\\d+(?:\\.\\d+)?)\\s*(min(?:ute)?s?|m|hr?s?|hours?|h))\\b", RegexOption.IGNORE_CASE)
-    private val RX_SPOKEN_OFFSET = Regex("\\b(?:in|after)\\s+(?:a\\s+)?(half\\s+(?:an\\s+)?hour|quarter\\s+(?:of\\s+an\\s+)?hour|couple\\s+(?:of\\s+)?(min(?:ute)?s?|hr?s?|hours?|days?|weeks?)|few\\s+(min(?:ute)?s?|hr?s?|hours?|days?))\\b", RegexOption.IGNORE_CASE)
+    private val RX_SPOKEN_OFFSET = Regex("\\b(?:in|after)\\s+(?:a\\s+)?(week\\s+and\\s+a\\s+half|half\\s+(?:an\\s+)?hour|quarter\\s+(?:of\\s+an\\s+)?hour|couple\\s+(?:of\\s+)?(min(?:ute)?s?|hr?s?|hours?|days?|weeks?)|few\\s+(min(?:ute)?s?|hr?s?|hours?|days?))\\b", RegexOption.IGNORE_CASE)
     private val RX_COMPOUND_OFFSET = Regex("\\b(?:in|after)\\s+(\\d+)\\s*(?:hr?s?|hours?|h)\\s*(?:and\\s*)?(\\d+)\\s*(?:min(?:ute)?s?|m)\\b", RegexOption.IGNORE_CASE)
     private val RX_UNIT_OFFSET = Regex("\\b(?:in|after)\\s+($WORD_NUM_ALT|\\d+(?:\\.\\d+)?)\\s*(sec(?:ond)?s?|s|min(?:ute)?s?|m|hr?s?|hours?|h|days?|d|weeks?|wks?|w|fortnights?|months?|mos?|mo|years?|yrs?|y)\\b", RegexOption.IGNORE_CASE)
     private val RX_FROM_NOW = Regex("\\b($WORD_NUM_ALT|\\d+)\\s+(day|week|month)s?\\s+from\\s+(?:now|today)\\b", RegexOption.IGNORE_CASE)
+    private val RX_OFFSET_FROM_WEEKDAY = Regex("\\b($WORD_NUM_ALT|\\d+)\\s+(day|week)s?\\s+from\\s+(?:(this|next)\\s+)?($WEEKDAY_ALT)\\b", RegexOption.IGNORE_CASE)
     private val RX_HALF_PAST = Regex("\\b(?:(?:at|by|before|around|until|~)\\s+)?half\\s+(?:past\\s+)?(\\d{1,2})(?:\\s*(a\\.?m\\.?|p\\.?m\\.?))?\\b", RegexOption.IGNORE_CASE)
     private val RX_QUARTER = Regex("\\b(?:(?:at|by|before|around|until|~)\\s+)?quarter\\s+(past|to|till|of)\\s+(\\d{1,2})(?:\\s*(a\\.?m\\.?|p\\.?m\\.?))?\\b", RegexOption.IGNORE_CASE)
     private val RX_OCLOCK = Regex("\\b(?:(?:at|by|before|around|until|~)\\s+)?(\\d{1,2})\\s*o'?clock\\b", RegexOption.IGNORE_CASE)
@@ -99,21 +144,27 @@ object SmartAddParser {
     private val RX_COLON_DOT_TIME = Regex("\\b(?:(?:at|by|before|around|until|~)\\s+)?(\\d{1,2}):([0-5]\\d)\\b|\\b(?:at|by|before|around|until|~)\\s+(\\d{1,2})\\.([0-5]\\d)\\b", RegexOption.IGNORE_CASE)
     private val RX_BARE_PREP_HOUR = Regex("\\b(?:at|by|before|around|until|~)\\s+(\\d{1,2})(?:\\s+([0-5]\\d))?\\b$NON_TIME_UNIT_LOOKAHEAD", RegexOption.IGNORE_CASE)
     private val RX_EOD = Regex("\\b(?:(?:by|before|until)\\s+)?(eod|end\\s+of\\s+(?:the\\s+)?day|cob|close\\s+of\\s+business)\\b", RegexOption.IGNORE_CASE)
-    private val RX_NAMED_PERIOD = Regex("\\b(tonight|tonite|2nite|after\\s+lunch|before\\s+lunch|at\\s+lunch|lunchtime|after\\s+work|before\\s+bed|bedtime)\\b", RegexOption.IGNORE_CASE)
+    private val RX_NAMED_PERIOD = Regex("\\b(tonight|tonite|2nite|early\\s+morning|late\\s+afternoon|late\\s+evening|at\\s+dusk|after\\s+lunch|before\\s+lunch|at\\s+lunch|lunchtime|after\\s+work|before\\s+bed|bedtime)\\b", RegexOption.IGNORE_CASE)
+    private val RX_RESCHEDULE_DATE = Regex("\\b(from\\s+(?:(?:this|next)\\s+)?(?:$WEEKDAY_ALT|today|tomorrow|tmr|tmrw|tommorow|tomorow))\\s+(to\\s+(?:(this|next)\\s+)?($WEEKDAY_ALT|today|tomorrow|tmr|tmrw|tommorow|tomorow)(?:\\s+(morning|afternoon|evening|night))?)\\b", RegexOption.IGNORE_CASE)
     private val RX_OVERMORROW = Regex("\\b(?:(?:by|before|until|on)\\s+)?(?:the\\s+)?(day\\s+after\\s+tomorrow|overmorrow)(?:\\s+(morning|afternoon|evening|night))?\\b", RegexOption.IGNORE_CASE)
-    private val RX_TODAY_TMRW = Regex("\\b(?:(?:by|before|until|on)\\s+)?(today|tdy|2day|tomorrow|tmrw|tmr|tomo|tomorow|2mrw)(?:\\s+(morning|afternoon|evening|night))?\\b", RegexOption.IGNORE_CASE)
+    private val RX_TODAY_TMRW = Regex("\\b(?:(?:by|before|until|on)\\s+)?(today|tdy|2day|tomorrow|tmrw|tmr|tmrrw|tomo|tomorow|tommorow|tommorrow|2mrw)(?:\\s+(morning|afternoon|evening|night))?\\b", RegexOption.IGNORE_CASE)
     private val RX_THIS_PERIOD = Regex("\\b(this\\s+(morning|afternoon|evening)|later\\s+today)\\b", RegexOption.IGNORE_CASE)
-    private val RX_MILESTONES = Regex("\\b(?:(?:by|before|until|on)\\s+)?(eow|end\\s+of\\s+(?:the\\s+)?week|eom|end\\s+of\\s+(?:the\\s+)?month|next\\s+weekend|this\\s+weekend|next\\s+week|next\\s+month)\\b", RegexOption.IGNORE_CASE)
+    private val RX_ORDINAL_DOW_MONTH = Regex("\\b(?:(?:by|before|until|on)\\s+)?(?:the\\s+)?(1st|first|2nd|second|3rd|third|4th|fourth|last)\\s+($WEEKDAY_ALT)\\s+of\\s+(this|next)\\s+month\\b", RegexOption.IGNORE_CASE)
+    private val RX_NEXT_WEEK_DOW = Regex("\\b(?:(?:by|before|until|on)\\s+)?(?:next\\s+week\\s+($WEEKDAY_ALT)|($WEEKDAY_ALT)\\s+next\\s+week)(?:\\s+(morning|afternoon|evening|night))?\\b", RegexOption.IGNORE_CASE)
+    private val RX_MILESTONES = Regex("\\b(?:(?:by|before|until|on)\\s+)?(eow|end\\s+of\\s+(?:the\\s+)?week|eom|end\\s+of\\s+(?:the\\s+)?month|last\\s+day\\s+of\\s+(?:the\\s+|this\\s+)?month|eoq|end\\s+of\\s+(?:the\\s+)?quarter|next\\s+weekend|this\\s+weekend|next\\s+week|next\\s+month)\\b", RegexOption.IGNORE_CASE)
     private val RX_BARE_ISO_DATE = Regex("\\b(?:(?:by|before|until|on|due)\\s+)?(\\d{4})-(\\d{2})-(\\d{2})\\b", RegexOption.IGNORE_CASE)
     private val RX_SLASH_DATE = Regex("\\b(?:(by|before|until|on|due)\\s+)?(\\d{1,2})/(\\d{1,2})(?:/(\\d{2,4}))?\\b", RegexOption.IGNORE_CASE)
     private val RX_ORDINAL_DAY = Regex("\\b(?:(?:by|before|until|on)\\s+)?the\\s+(\\d{1,2})(?:st|nd|rd|th)\\b", RegexOption.IGNORE_CASE)
     private val RX_MONTH_DAY = Regex("\\b(?:(?:by|before|until|on)\\s+)?(?:($MONTH_ALT)[\\s-]+(\\d{1,2})(?:st|nd|rd|th)?|(\\d{1,2})(?:st|nd|rd|th)?[\\s-]+($MONTH_ALT))(?:,?\\s*(20\\d{2}))?(?:\\s+(morning|afternoon|evening|night))?\\b", RegexOption.IGNORE_CASE)
-    private val RX_WEEKDAY = Regex("\\b(?:(by|before|until|next|this|on)\\s+)?($WEEKDAY_ALT)(?:\\s+(morning|afternoon|evening|night))?\\b", RegexOption.IGNORE_CASE)
+    private val RX_WEEKDAY = Regex("\\b(?:(by|before|until|next|this\\s+coming|this|on)\\s+)?($WEEKDAY_ALT)(?:\\s+(morning|afternoon|evening|night))?\\b", RegexOption.IGNORE_CASE)
     private val RX_STANDALONE_PERIOD = Regex("\\b(?:in\\s+the\\s+)?(morning|afternoon|evening)\\b", RegexOption.IGNORE_CASE)
-    private val RX_PRIORITY_KW = Regex("(?<=^|\\s)(!!|!|\\burgent\\b|\\basap\\b|\\bimportant\\b|\\bhigh\\s+priority\\b)(?=\\s|$)", RegexOption.IGNORE_CASE)
+    private val RX_PRIORITY_KW = Regex("(?<=^|\\s)(!!!|!!|!|\\bp1\\b|\\bp2\\b|\\bp3\\b|\\burgent\\b|\\basap\\b|\\bimportant\\b|\\bhigh\\s+priority\\b|\\bmedium\\s+priority\\b|\\blow\\s+priority\\b)(?=\\s|$)", RegexOption.IGNORE_CASE)
     private val RX_MULTI_WS = Regex("\\s+")
     private val RX_LEADING_CONJ = Regex("^\\s*(?:to|and)\\s+", RegexOption.IGNORE_CASE)
-    private val RX_TRAILING_PREP = Regex("\\s+(?:at|on|by|in|for|to|around|before|until|~)\\s*$", RegexOption.IGNORE_CASE)
+    private val RX_TRAILING_PREP = Regex("\\s+(?:at|on|by|in|for|to|of|around|before|until|~)\\s*$", RegexOption.IGNORE_CASE)
+    private val RX_SPACE_BEFORE_PUNCT = Regex("\\s+([,;])")
+    private val RX_DUP_PUNCT = Regex("([,;])(?:\\s*[,;])+")
+    private val RX_EDGE_PUNCT = Regex("^(?:\\s*[,;:\\-–—]+\\s*)|(?:\\s*[,;\\-–—]+\\s*)$")
 
     fun parse(
         input: String,
@@ -187,8 +238,17 @@ object SmartAddParser {
             return true
         }
 
-        // Protect possessive/proper constructs like "Tuesday's cafe", "May's", or quoted text
+        // Protect URLs, backtick-escaped literals, possessive/proper constructs ("Tuesday's cafe"), and quoted text
         val protectedMask = BooleanArray(input.length)
+        RX_URL.findAll(input).forEach { m ->
+            for (i in m.range) protectedMask[i] = true
+        }
+        RX_BACKTICK_ESCAPE.findAll(input).forEach { m ->
+            // Strip the surrounding backtick delimiters while keeping interior text protected & literal
+            consumedMask[m.range.first] = true
+            consumedMask[m.range.last] = true
+            for (i in (m.range.first + 1) until m.range.last) protectedMask[i] = true
+        }
         RX_PROTECTED.findAll(input).forEach { m ->
             for (i in m.range) protectedMask[i] = true
         }
@@ -217,24 +277,38 @@ object SmartAddParser {
         }
 
         RX_EXPLICIT_PROJ.findAll(input).forEach { m ->
-            val proj = m.groupValues[1]
-            if (addSpan(m.range.first, m.range.last + 1, SpanCategory.PROJECT, "+$proj")) {
-                explicitProjects.add(proj)
+            if (isUnprotected(m.range)) {
+                val proj = m.groupValues[1]
+                if (addSpan(m.range.first, m.range.last + 1, SpanCategory.PROJECT, "+$proj")) {
+                    explicitProjects.add(proj)
+                }
             }
         }
 
         RX_EXPLICIT_CTX.findAll(input).forEach { m ->
-            val ctx = m.groupValues[1]
-            if (addSpan(m.range.first, m.range.last + 1, SpanCategory.CONTEXT, "@$ctx")) {
-                explicitContexts.add(ctx)
+            if (isUnprotected(m.range)) {
+                val ctx = m.groupValues[1]
+                if (addSpan(m.range.first, m.range.last + 1, SpanCategory.CONTEXT, "@$ctx")) {
+                    explicitContexts.add(ctx)
+                }
             }
         }
 
         RX_EXPLICIT_KV.findAll(input).forEach { m ->
+            if (!isUnprotected(m.range)) return@forEach
             val key = m.groupValues[1]
+            val keyLower = key.lowercase()
             val value = m.groupValues[2]
-            if (key.lowercase() !in setOf("http", "https", "mailto", "note")) {
-                when (key) {
+            val isProseOrUrl = keyLower in setOf(
+                "http", "https", "mailto", "ftp", "file", "tel", "geo",
+                "re", "fw", "fwd", "cc", "bcc", "vs", "eg", "ie", "nb", "ps", "tl"
+            ) || value.startsWith("//")
+            val isNonFileNote = keyLower == "note" &&
+                '/' !in value &&
+                !value.endsWith(".md", ignoreCase = true) &&
+                !value.endsWith(".txt", ignoreCase = true)
+            if (!isProseOrUrl && !isNonFileNote) {
+                when (keyLower) {
                     "due" -> runCatching { LocalDate.parse(value.substringBefore('T')) }.getOrNull()?.let { parsedDate ->
                         val parsedInlineTime = if ('T' in value) {
                             runCatching { LocalTime.parse(value.substringAfter('T')) }.getOrNull()
@@ -268,8 +342,10 @@ object SmartAddParser {
                         }
                     }
                     else -> {
-                        markRange(m.range.first, m.range.last + 1)
-                        passthroughTags.add("${key}:${value}")
+                        if (':' !in value) {
+                            markRange(m.range.first, m.range.last + 1)
+                            passthroughTags.add("${key}:${value}")
+                        }
                     }
                 }
             }
@@ -286,6 +362,8 @@ object SmartAddParser {
         var hasImmediateRelativeOffset = false
         var exactOffsetMillis: Long? = null
         val inferredReminders = mutableListOf<String>()
+        val pendingAmbiguousRemAt = mutableListOf<Triple<Int, Int, String>>() // (hour12, min, kind)
+        var overrideReminderKind: String? = null // e.g. "s" for silent, "ar" for repeating alarm
 
         // Track meridiem-less 12h clock times (e.g. "at 9", "by 5", "half past 2") so we can
         // resolve AM vs PM accurately AFTER dates and period words ("morning", "tonight") are parsed.
@@ -293,8 +371,9 @@ object SmartAddParser {
         var periodHint: String? = null // "morning", "afternoon", "evening", "night"
         var pendingBareWeekday: DayOfWeek? = null
 
-        // PASS 1b: Leading reminder command prefix ("remind me to ", "alarm me to ", "notify me to ", "remember to ")
-        RX_LEADING_REM.find(input)?.let { m ->
+        // PASS 1b: Leading reminder command prefix ("remind me to ...", "remind me in 10m to ...", "remember to ...")
+        val leadingMatch = RX_LEADING_REM.find(input) ?: RX_LEADING_REM_DEFERRED.find(input)
+        leadingMatch?.let { m ->
             if (isUnprotected(m.range)) {
                 val verb = m.groupValues[1].lowercase()
                 leadingReminderKind = if (verb.startsWith("alarm")) "a" else "n"
@@ -313,9 +392,56 @@ object SmartAddParser {
             }
         }
 
+        RX_SILENT_REM.find(input)?.let { m ->
+            if (isUnprotected(m.range) && addSpan(m.range.first, m.range.last + 1, SpanCategory.REMINDER, "rem:/s")) {
+                overrideReminderKind = "s"
+                hasLeadingReminderIntent = true
+                leadingReminderKind = "s"
+            }
+        }
+
+        RX_REPEAT_ALARM.find(input)?.let { m ->
+            if (isUnprotected(m.range) && addSpan(m.range.first, m.range.last + 1, SpanCategory.REMINDER, "rem:/a/svr")) {
+                overrideReminderKind = "a/svr"
+                hasLeadingReminderIntent = true
+                leadingReminderKind = "a/svr"
+            }
+        }
+
+        RX_WAKE_ALARM.find(input)?.let { m ->
+            if (isUnprotected(m.range)) {
+                val h = m.groupValues[1].toIntOrNull()
+                val min = m.groupValues[2].ifEmpty { "0" }.toIntOrNull() ?: 0
+                val mer = m.groupValues[3]
+                if (h != null && h in 0..23 && min in 0..59) {
+                    val alarmKind = overrideReminderKind ?: "a"
+                    if (mer.isNotEmpty() || h == 0 || h >= 13) {
+                        val parsedTime = parseClockTokens(m.groupValues[1], m.groupValues[2], mer)
+                        if (parsedTime != null) {
+                            val tStr = "%02d:%02d".format(parsedTime.hour, parsedTime.minute)
+                            if (addSpan(m.range.first, m.range.last + 1, SpanCategory.REMINDER, "duetime:$tStr rem:0m/$alarmKind")) {
+                                if (inferredDueTime == null && ambiguousHourMinute == null) inferredDueTime = parsedTime
+                                inferredReminders.add("0m/$alarmKind")
+                                leadingReminderKind = alarmKind
+                                hasLeadingReminderIntent = true
+                            }
+                        }
+                    } else if (h in 1..12) {
+                        val tStr = "%02d:%02d".format(h, min)
+                        if (addSpan(m.range.first, m.range.last + 1, SpanCategory.REMINDER, "duetime:$tStr rem:0m/$alarmKind")) {
+                            if (inferredDueTime == null && ambiguousHourMinute == null) ambiguousHourMinute = h to min
+                            inferredReminders.add("0m/$alarmKind")
+                            leadingReminderKind = alarmKind
+                            hasLeadingReminderIntent = true
+                        }
+                    }
+                }
+            }
+        }
+
         RX_REM_BEFORE.findAll(input).forEach { m ->
             if (isUnprotected(m.range)) {
-                val kind = if (m.groupValues[1].lowercase().startsWith("alarm")) "a" else "n"
+                val kind = overrideReminderKind ?: if (m.groupValues[1].lowercase().startsWith("alarm")) "a" else "n"
                 val amount = m.groupValues[2].toDoubleOrNull() ?: 15.0
                 val unitChar = m.groupValues[3].lowercase()[0]
                 val spec = if (amount % 1.0 == 0.0) {
@@ -337,7 +463,7 @@ object SmartAddParser {
 
         RX_REM_DAY_BEFORE.findAll(input).forEach { m ->
             if (isUnprotected(m.range)) {
-                val kind = if (m.groupValues[1].lowercase().startsWith("alarm")) "a" else "n"
+                val kind = overrideReminderKind ?: if (m.groupValues[1].lowercase().startsWith("alarm")) "a" else "n"
                 val spec = "-1d/$kind"
                 if (addSpan(m.range.first, m.range.last + 1, SpanCategory.REMINDER, "rem:$spec")) {
                     inferredReminders.add(spec)
@@ -347,13 +473,28 @@ object SmartAddParser {
 
         RX_REM_AT.findAll(input).forEach { m ->
             if (isUnprotected(m.range)) {
-                val kind = if (m.groupValues[1].lowercase().startsWith("alarm")) "a" else "n"
-                val parsedTime = parseClockTokens(m.groupValues[2], m.groupValues[3], m.groupValues[4])
-                if (parsedTime != null) {
-                    val timeStr = "%02d:%02d".format(parsedTime.hour, parsedTime.minute)
-                    val spec = "$timeStr/$kind"
-                    if (addSpan(m.range.first, m.range.last + 1, SpanCategory.REMINDER, "rem:$spec")) {
-                        inferredReminders.add(spec)
+                val kind = overrideReminderKind ?: if (m.groupValues[1].lowercase().startsWith("alarm")) "a" else "n"
+                val hStr = m.groupValues[2]
+                val minStr = m.groupValues[3]
+                val mer = m.groupValues[4]
+                val h = hStr.toIntOrNull()
+                val min = minStr.ifEmpty { "0" }.toIntOrNull() ?: 0
+                if (h != null && h in 0..23 && min in 0..59) {
+                    val isExplicit24h = mer.isNotEmpty() || h == 0 || h >= 13 || (hStr.length == 2 && hStr.startsWith("0"))
+                    if (isExplicit24h) {
+                        val parsedTime = parseClockTokens(hStr, minStr, mer)
+                        if (parsedTime != null) {
+                            val timeStr = "%02d:%02d".format(parsedTime.hour, parsedTime.minute)
+                            val spec = "$timeStr/$kind"
+                            if (addSpan(m.range.first, m.range.last + 1, SpanCategory.REMINDER, "rem:$spec")) {
+                                inferredReminders.add(spec)
+                            }
+                        }
+                    } else if (h in 1..12) {
+                        val provisional = "%02d:%02d/$kind".format(h, min)
+                        if (addSpan(m.range.first, m.range.last + 1, SpanCategory.REMINDER, "rem:$provisional")) {
+                            pendingAmbiguousRemAt.add(Triple(h, min, kind))
+                        }
                     }
                 }
             }
@@ -362,16 +503,114 @@ object SmartAddParser {
         // =====================================================================
         // PASS 3: Recurrence & Defer / Threshold (`t:`)
         // =====================================================================
+        RX_REC_EOM.find(input)?.let { m ->
+            if (inferredRecurrence == null && isUnprotected(m.range)) {
+                if (addSpan(m.range.first, m.range.last + 1, SpanCategory.RECURRENCE, "rec:+eom")) {
+                    inferredRecurrence = "+eom"
+                    if (inferredDueDate == null) {
+                        inferredDueDate = today.with(TemporalAdjusters.lastDayOfMonth())
+                    }
+                }
+            }
+        }
+
+        RX_REC_ORDINAL_DOW.find(input)?.let { m ->
+            if (inferredRecurrence == null && isUnprotected(m.range)) {
+                val ordRaw = m.groupValues[1].ifEmpty { m.groupValues[3] }.lowercase()
+                val dowRaw = m.groupValues[2].ifEmpty { m.groupValues[4] }.lowercase()
+                val dow = WEEKDAY_MAP[dowRaw]
+                val ordCode = normalizeOrdinalCode(ordRaw)
+                val dowCode = dow?.let { WEEKDAY_SHORT_CODE[it] }
+                if (dow != null && ordCode != null && dowCode != null) {
+                    val recToken = "+$ordCode-$dowCode"
+                    if (addSpan(m.range.first, m.range.last + 1, SpanCategory.RECURRENCE, "rec:$recToken")) {
+                        inferredRecurrence = recToken
+                        if (inferredDueDate == null) {
+                            inferredDueDate = resolveOrdinalWeekdayInMonth(today, ordCode, dow, nextMonthOnly = false)
+                        }
+                    }
+                }
+            }
+        }
+
+        RX_REC_MULTI_WEEKDAY.find(input)?.let { m ->
+            if (inferredRecurrence == null && isUnprotected(m.range)) {
+                val dows = RX_WEEKDAY_TOKEN.findAll(m.value)
+                    .mapNotNull { WEEKDAY_MAP[it.groupValues[1].lowercase()] }
+                    .distinct()
+                    .toList()
+                if (dows.size >= 2) {
+                    val recToken = dows.mapNotNull { WEEKDAY_SHORT_CODE[it] }.joinToString(",")
+                    if (addSpan(m.range.first, m.range.last + 1, SpanCategory.RECURRENCE, "rec:$recToken")) {
+                        inferredRecurrence = recToken
+                        if (inferredDueDate == null) {
+                            inferredDueDate = resolveNextOfWeekdays(today, dows.toSet())
+                        }
+                    }
+                }
+            }
+        }
+
+        RX_REC_EVERY_OTHER.find(input)?.let { m ->
+            if (inferredRecurrence == null && isUnprotected(m.range)) {
+                val strictPrefix = if (m.groupValues[1].isNotEmpty()) "+" else ""
+                val target = m.groupValues[2].lowercase()
+                val dow = WEEKDAY_MAP[target]
+                val recToken = when {
+                    dow != null -> "${strictPrefix}2w"
+                    target == "day" -> "${strictPrefix}2d"
+                    target == "week" -> "${strictPrefix}2w"
+                    target == "month" -> "${strictPrefix}2m"
+                    else -> "${strictPrefix}2y"
+                }
+                if (addSpan(m.range.first, m.range.last + 1, SpanCategory.RECURRENCE, "rec:$recToken")) {
+                    inferredRecurrence = recToken
+                    if (dow != null && inferredDueDate == null) {
+                        inferredDueDate = resolveBareWeekday(today, now.toLocalTime(), dow, inferredDueTime)
+                        pendingBareWeekday = dow
+                    }
+                }
+            }
+        }
+
+        RX_REC_SHORTHAND.find(input)?.let { m ->
+            if (inferredRecurrence == null && isUnprotected(m.range)) {
+                val strictPrefix = if (m.groupValues[1].isNotEmpty()) "+" else ""
+                val kw = m.groupValues[2].lowercase()
+                val recToken = when (kw) {
+                    "biweekly", "bi-weekly", "fortnightly" -> "${strictPrefix}2w"
+                    "quarterly" -> "${strictPrefix}3m"
+                    else -> "${strictPrefix}1y"
+                }
+                if (addSpan(m.range.first, m.range.last + 1, SpanCategory.RECURRENCE, "rec:$recToken")) {
+                    inferredRecurrence = recToken
+                }
+            }
+        }
+
+        RX_REC_DOM_MONTHLY.find(input)?.let { m ->
+            if (inferredRecurrence == null && isUnprotected(m.range)) {
+                val dom = m.groupValues[1].toIntOrNull()
+                if (dom != null && dom in 1..31 && addSpan(m.range.first, m.range.last + 1, SpanCategory.RECURRENCE, "rec:+1m")) {
+                    inferredRecurrence = "+1m"
+                    if (inferredDueDate == null) {
+                        inferredDueDate = resolveDayOfMonth(today, dom)
+                    }
+                }
+            }
+        }
+
         RX_REC_WEEKDAYS.find(input)?.let { m ->
-            if (isUnprotected(m.range) && addSpan(m.range.first, m.range.last + 1, SpanCategory.RECURRENCE, "rec:1b")) {
+            if (inferredRecurrence == null && isUnprotected(m.range) && addSpan(m.range.first, m.range.last + 1, SpanCategory.RECURRENCE, "rec:1b")) {
                 inferredRecurrence = "1b"
             }
         }
 
         RX_REC_PERIODIC.find(input)?.let { m ->
             if (inferredRecurrence == null && isUnprotected(m.range)) {
-                val count = m.groupValues[1].ifEmpty { "1" }.toInt()
-                val unitWord = (m.groupValues[2].ifEmpty { m.groupValues[3] }.ifEmpty { m.value }).lowercase()
+                val isStrictWord = m.groupValues[1].isNotEmpty()
+                val count = m.groupValues[2].ifEmpty { "1" }.toInt()
+                val unitWord = (m.groupValues[3].ifEmpty { m.groupValues[4] }.ifEmpty { m.value.removePrefix(m.groupValues[1]) }).lowercase().trim()
                 val unit = when {
                     unitWord.startsWith("d") -> "d"
                     unitWord.startsWith("w") -> "w"
@@ -379,10 +618,11 @@ object SmartAddParser {
                     unitWord.startsWith("y") -> "y"
                     else -> "d"
                 }
-                val recToken = "${count}${unit}"
+                val dom = m.groupValues[5].toIntOrNull()
+                val strictPrefix = if (isStrictWord || dom != null) "+" else ""
+                val recToken = "${strictPrefix}${count}${unit}"
                 if (addSpan(m.range.first, m.range.last + 1, SpanCategory.RECURRENCE, "rec:$recToken")) {
                     inferredRecurrence = recToken
-                    val dom = m.groupValues[4].toIntOrNull()
                     if (dom != null && dom in 1..31) {
                         inferredDueDate = resolveDayOfMonth(today, dom)
                     }
@@ -391,33 +631,35 @@ object SmartAddParser {
         }
 
         RX_REC_WEEKDAY.find(input)?.let { m ->
-            if (isUnprotected(m.range)) {
-                val dow = WEEKDAY_MAP[m.groupValues[1].lowercase()]
-                if (dow != null && addSpan(m.range.first, m.range.last + 1, SpanCategory.RECURRENCE, "rec:1w")) {
-                    inferredRecurrence = "1w"
+            if (inferredRecurrence == null && isUnprotected(m.range)) {
+                val strictPrefix = if (m.groupValues[1].isNotEmpty()) "+" else ""
+                val dow = WEEKDAY_MAP[m.groupValues[2].lowercase()]
+                val recToken = "${strictPrefix}1w"
+                if (dow != null && addSpan(m.range.first, m.range.last + 1, SpanCategory.RECURRENCE, "rec:$recToken")) {
+                    inferredRecurrence = recToken
                     inferredDueDate = resolveBareWeekday(today, now.toLocalTime(), dow, inferredDueTime)
                     pendingBareWeekday = dow
                 }
             }
         }
 
-        // Defer / Threshold date ("starting tomorrow", "starting next monday", "defer until friday", "defer to 2026-12-01")
+        // Defer / Threshold date ("starting tomorrow", "hide until monday", "wait until May 5", "not before friday")
         RX_DEFER.find(input)?.let { m ->
             if (explicitThreshold == null && isUnprotected(m.range)) {
                 val mod = m.groupValues[1].lowercase()
                 val target = m.groupValues[2].lowercase().replace(RX_MULTI_WS, " ")
                 val resolvedThreshold = when {
                     target == "today" -> today
-                    target in setOf("tomorrow", "tmr", "tmrw") -> today.plusDays(1)
+                    target in setOf("tomorrow", "tmr", "tmrw", "tommorow", "tommorrow", "tomorow") -> today.plusDays(1)
                     target == "next week" -> today.with(TemporalAdjusters.next(DayOfWeek.MONDAY))
                     target == "next month" -> today.plusMonths(1).withDayOfMonth(1)
                     RX_ISO_DATE_ONLY.matches(target) -> runCatching { LocalDate.parse(target) }.getOrNull()
                     target in WEEKDAY_MAP -> {
                         val dow = WEEKDAY_MAP[target]!!
-                        if (mod == "next") today.with(TemporalAdjusters.next(dow))
+                        if (mod == "next") resolveNextWeekday(today, dow, rules.nextWeekdayMode)
                         else resolveBareWeekday(today, now.toLocalTime(), dow, null)
                     }
-                    else -> null
+                    else -> parseMonthDaySimple(target, today)
                 }
                 if (resolvedThreshold != null && addSpan(m.range.first, m.range.last + 1, SpanCategory.DATE_TIME, "t:$resolvedThreshold")) {
                     inferredThreshold = resolvedThreshold
@@ -426,14 +668,17 @@ object SmartAddParser {
         }
 
         // =====================================================================
-        // PASS 4: Ranges & Durations ("2 to 3pm", "14:00-15:30", "from 9 to 11", "for 45 min")
+        // PASS 4: Ranges & Durations ("2 to 3pm", "between 2 and 4pm", "14:00-15:30", "for 45 min")
         // =====================================================================
-        RX_RANGE_MERIDIEM.find(input)?.let { m ->
-            if (isUnprotected(m.range)) {
-                val endMeridiem = m.groupValues[6]
-                val startMeridiem = m.groupValues[3].ifEmpty { endMeridiem }
-                val startTime = parseClockTokens(m.groupValues[1], m.groupValues[2], startMeridiem)
-                val endTime = parseClockTokens(m.groupValues[4], m.groupValues[5], endMeridiem)
+        RX_RANGE_MERIDIEM.findAll(input).forEach { m ->
+            if (inferredDueTime == null && isUnprotected(m.range)) {
+                val prefix = m.groupValues[1].lowercase().trim()
+                val sep = m.groupValues[5].lowercase()
+                if (sep == "and" && prefix != "between") return@forEach
+                val endMeridiem = m.groupValues[8]
+                val startMeridiem = m.groupValues[4].ifEmpty { endMeridiem }
+                val startTime = parseClockTokens(m.groupValues[2], m.groupValues[3], startMeridiem)
+                val endTime = parseClockTokens(m.groupValues[6], m.groupValues[7], endMeridiem)
                 if (startTime != null && endTime != null) {
                     val diffMins = Duration.between(startTime, endTime).toMinutes().toInt()
                         .let { if (it <= 0) it + 12 * 60 else it }
@@ -445,11 +690,14 @@ object SmartAddParser {
             }
         }
 
-        // 24h or colon time ranges without am/pm ("14:00-15:30", "9:30 to 10:30")
-        RX_RANGE_24H.find(input)?.let { m ->
+        // 24h or colon time ranges without am/pm ("14:00-15:30", "between 9:30 and 10:30")
+        RX_RANGE_24H.findAll(input).forEach { m ->
             if (inferredDueTime == null && isUnprotected(m.range)) {
-                val startTime = parseClockTokens(m.groupValues[1], m.groupValues[2], "")
-                val endTime = parseClockTokens(m.groupValues[3], m.groupValues[4], "")
+                val prefix = m.groupValues[1].lowercase().trim()
+                val sep = m.groupValues[4].lowercase()
+                if (sep == "and" && prefix != "between") return@forEach
+                val startTime = parseClockTokens(m.groupValues[2], m.groupValues[3], "")
+                val endTime = parseClockTokens(m.groupValues[5], m.groupValues[6], "")
                 if (startTime != null && endTime != null) {
                     val diffMins = Duration.between(startTime, endTime).toMinutes().toInt()
                         .let { if (it <= 0) it + 12 * 60 else it }
@@ -479,11 +727,12 @@ object SmartAddParser {
         // =====================================================================
         // PASS 5: Granular Relative Offsets (digits, word-numbers & English idioms)
         // =====================================================================
-        // 5a. Spoken offset idioms ("in half an hour", "in a quarter hour", "in a couple of hours", "in a few minutes")
+        // 5a. Spoken offset idioms ("in a week and a half", "in half an hour", "in a quarter hour", "in a couple of hours", "in a few minutes")
         RX_SPOKEN_OFFSET.find(input)?.let { m ->
             if (inferredDueDate == null && isUnprotected(m.range)) {
-                val phrase = m.groupValues[1].lowercase()
+                val phrase = m.groupValues[1].lowercase().replace(RX_MULTI_WS, " ")
                 val (targetDt, offsetMs, assignTime) = when {
+                    phrase.startsWith("week") -> Triple(now.plusDays(10), null, false)
                     phrase.startsWith("half") -> Triple(now.plusMinutes(30), 30 * 60_000L, true)
                     phrase.startsWith("quarter") -> Triple(now.plusMinutes(15), 15 * 60_000L, true)
                     phrase.startsWith("couple") -> {
@@ -573,7 +822,8 @@ object SmartAddParser {
 
                 val dLocal = targetDt.toLocalDate()
                 val tLocal = LocalTime.of(targetDt.hour, targetDt.minute)
-                val assignTime = isSubDayOrExact || hasLeadingReminderIntent || unit.startsWith("mo") || unit.startsWith("y")
+                // Only attach a clock time for sub-day/fractional offsets or explicit leading reminder intent
+                val assignTime = isSubDayOrExact || hasLeadingReminderIntent
                 val resolvedLabel = if (assignTime) "due:$dLocal duetime:${"%02d:%02d".format(tLocal.hour, tLocal.minute)}" else "due:$dLocal"
 
                 if (addSpan(m.range.first, m.range.last + 1, SpanCategory.DATE_TIME, resolvedLabel)) {
@@ -607,6 +857,27 @@ object SmartAddParser {
                 }
                 if (addSpan(m.range.first, m.range.last + 1, SpanCategory.DATE_TIME, "due:$d")) {
                     inferredDueDate = d
+                }
+            }
+        }
+
+        // 5e. "2 weeks from Friday" / "3 days from Monday"
+        RX_OFFSET_FROM_WEEKDAY.find(input)?.let { m ->
+            if (inferredDueDate == null && isUnprotected(m.range)) {
+                val amt = (WORD_NUMBER_MAP[m.groupValues[1].lowercase()] ?: m.groupValues[1].toDoubleOrNull() ?: 1.0).toLong()
+                val unit = m.groupValues[2].lowercase()
+                val mod = m.groupValues[3].lowercase()
+                val dow = WEEKDAY_MAP[m.groupValues[4].lowercase()]
+                if (dow != null) {
+                    val anchor = if (mod == "next") {
+                        resolveNextWeekday(today, dow, rules.nextWeekdayMode)
+                    } else {
+                        today.with(TemporalAdjusters.nextOrSame(dow))
+                    }
+                    val d = if (unit == "week") anchor.plusWeeks(amt) else anchor.plusDays(amt)
+                    if (addSpan(m.range.first, m.range.last + 1, SpanCategory.DATE_TIME, "due:$d")) {
+                        inferredDueDate = d
+                    }
                 }
             }
         }
@@ -782,6 +1053,10 @@ object SmartAddParser {
                 val phrase = m.groupValues[1].lowercase().replace(RX_MULTI_WS, "_")
                 val (tm, hint) = when (phrase) {
                     "tonight", "tonite", "2nite" -> rules.tonightTime to "night"
+                    "early_morning" -> LocalTime.of(7, 30) to "morning"
+                    "late_afternoon" -> LocalTime.of(16, 30) to "afternoon"
+                    "late_evening" -> LocalTime.of(21, 0) to "evening"
+                    "at_dusk" -> LocalTime.of(18, 30) to "evening"
                     "after_lunch" -> rules.afterLunchTime to "afternoon"
                     "before_lunch" -> LocalTime.of(11, 30) to "morning"
                     "at_lunch", "lunchtime" -> LocalTime.of(12, 30) to "afternoon"
@@ -801,6 +1076,42 @@ object SmartAddParser {
         // =====================================================================
         // PASS 7: Calendar & Relative Dates (abbreviations, milestones, numeric, weekdays)
         // =====================================================================
+        // 7.0. Rescheduling phrases ("move meeting from Monday to Thursday") -> keep "from Monday" in title, use Thursday as due date
+        RX_RESCHEDULE_DATE.find(input)?.let { m ->
+            if (inferredDueDate == null && isUnprotected(m.range)) {
+                val fromGroup = m.groups[1]
+                val toGroup = m.groups[2]
+                val mod = m.groupValues[3].lowercase()
+                val targetTok = m.groupValues[4].lowercase()
+                val period = m.groupValues[5].lowercase()
+                val targetDate = when {
+                    targetTok == "today" -> today
+                    targetTok in setOf("tomorrow", "tmr", "tmrw", "tommorow", "tomorow") -> today.plusDays(1)
+                    targetTok in WEEKDAY_MAP -> {
+                        val dow = WEEKDAY_MAP[targetTok]!!
+                        if (mod == "next") resolveNextWeekday(today, dow, rules.nextWeekdayMode)
+                        else {
+                            pendingBareWeekday = dow
+                            resolveBareWeekday(today, now.toLocalTime(), dow, inferredDueTime ?: explicitDueTime)
+                        }
+                    }
+                    else -> null
+                }
+                if (fromGroup != null && toGroup != null && targetDate != null) {
+                    for (i in fromGroup.range) protectedMask[i] = true
+                    if (addSpan(toGroup.range.first, toGroup.range.last + 1, SpanCategory.DATE_TIME, "due:$targetDate")) {
+                        inferredDueDate = targetDate
+                        if (period.isNotEmpty()) {
+                            periodHint = period
+                            if (inferredDueTime == null && ambiguousHourMinute == null) {
+                                inferredDueTime = periodToDefaultTime(period, rules)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // 7a. "day after tomorrow" / "overmorrow"
         RX_OVERMORROW.find(input)?.let { m ->
             if (inferredDueDate == null && isUnprotected(m.range)) {
@@ -818,11 +1129,11 @@ object SmartAddParser {
             }
         }
 
-        // 7b. "today" / "tdy" / "2day" / "tomorrow" / "tmr" / "tmrw" / "tomo" / "tomorow" / "2mrw" (+ optional period)
+        // 7b. "today" / "tdy" / "2day" / "tomorrow" / "tmr" / "tmrw" / typos (+ optional period)
         RX_TODAY_TMRW.find(input)?.let { m ->
             if (inferredDueDate == null && isUnprotected(m.range)) {
                 val tok = m.groupValues[1].lowercase()
-                val isTomorrow = tok in setOf("tomorrow", "tmr", "tmrw", "tomo", "tomorow", "2mrw")
+                val isTomorrow = tok !in setOf("today", "tdy", "2day")
                 val baseD = if (isTomorrow) today.plusDays(1) else today
                 val period = m.groupValues[2].lowercase()
                 if (addSpan(m.range.first, m.range.last + 1, SpanCategory.DATE_TIME, "due:$baseD")) {
@@ -855,7 +1166,43 @@ object SmartAddParser {
             }
         }
 
-        // 7d. Milestones: eow, eom, this/next weekend, next week, next month
+        // 7c2. Ordinal weekday of this/next month ("first Monday of next month", "last Friday of this month")
+        RX_ORDINAL_DOW_MONTH.find(input)?.let { m ->
+            if (inferredDueDate == null && isUnprotected(m.range)) {
+                val ordCode = normalizeOrdinalCode(m.groupValues[1].lowercase())
+                val dow = WEEKDAY_MAP[m.groupValues[2].lowercase()]
+                val whichMonth = m.groupValues[3].lowercase()
+                if (ordCode != null && dow != null) {
+                    val d = resolveOrdinalWeekdayInMonth(today, ordCode, dow, nextMonthOnly = (whichMonth == "next"))
+                    if (addSpan(m.range.first, m.range.last + 1, SpanCategory.DATE_TIME, "due:$d")) {
+                        inferredDueDate = d
+                    }
+                }
+            }
+        }
+
+        // 7c3. Explicit "next week Tuesday" / "Tuesday next week"
+        RX_NEXT_WEEK_DOW.find(input)?.let { m ->
+            if (inferredDueDate == null && isUnprotected(m.range)) {
+                val dowStr = m.groupValues[1].ifEmpty { m.groupValues[2] }.lowercase()
+                val period = m.groupValues[3].lowercase()
+                val dow = WEEKDAY_MAP[dowStr]
+                if (dow != null) {
+                    val d = resolveNextWeekWeekday(today, dow)
+                    if (addSpan(m.range.first, m.range.last + 1, SpanCategory.DATE_TIME, "due:$d")) {
+                        inferredDueDate = d
+                        if (period.isNotEmpty()) {
+                            periodHint = period
+                            if (inferredDueTime == null && ambiguousHourMinute == null) {
+                                inferredDueTime = periodToDefaultTime(period, rules)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 7d. Milestones: eow, eom, last day of month, eoq, this/next weekend, next week, next month
         RX_MILESTONES.find(input)?.let { m ->
             if (inferredDueDate == null && isUnprotected(m.range)) {
                 val phrase = m.groupValues[1].lowercase().replace(RX_MULTI_WS, " ")
@@ -864,8 +1211,12 @@ object SmartAddParser {
                         val fri = if (today.dayOfWeek == DayOfWeek.FRIDAY) today else today.with(TemporalAdjusters.next(DayOfWeek.FRIDAY))
                         fri to rules.eodTime
                     }
-                    phrase == "eom" || phrase.contains("of month") || phrase.contains("of the month") ->
+                    phrase == "eom" || phrase.contains("of month") || phrase.contains("of the month") || phrase.contains("of this month") ->
                         today.with(TemporalAdjusters.lastDayOfMonth()) to null
+                    phrase == "eoq" || phrase.contains("quarter") -> {
+                        val quarterEndMonth = ((today.monthValue - 1) / 3 + 1) * 3
+                        LocalDate.of(today.year, quarterEndMonth, 1).with(TemporalAdjusters.lastDayOfMonth()) to null
+                    }
                     phrase == "next weekend" ->
                         today.with(TemporalAdjusters.next(DayOfWeek.SATURDAY)).plusWeeks(1) to null
                     phrase == "this weekend" -> {
@@ -897,7 +1248,9 @@ object SmartAddParser {
             }
         }
 
-        // 7f. Slash numeric dates ("25/11", "11/25", "11/25/2026", "25/11/26") — skips common bare fractions like "1/2" or "3/4"
+        // 7f. Slash numeric dates ("25/11", "11/25", "11/25/2026", "25/11/26")
+        // Guards bare fractions ("1/2") and common ratios/ratings ("24/7", "16/9", "10/10") and respects `date_order`.
+        val preferDmy = resolveIsDmy(rules.dateOrder)
         RX_SLASH_DATE.findAll(input).forEach { m ->
             if (inferredDueDate == null && isUnprotected(m.range)) {
                 val prep = m.groupValues[1]
@@ -909,12 +1262,13 @@ object SmartAddParser {
                     rawYear < 100 -> 2000 + rawYear
                     else -> rawYear
                 }
-                val isBareFraction = explicitYear == null && prep.isEmpty() && a != null && b != null && (a to b) in COMMON_FRACTIONS
-                if (!isBareFraction && a != null && b != null && a in 1..31 && b in 1..31) {
+                val isBareNonDate = explicitYear == null && prep.isEmpty() && a != null && b != null &&
+                    ((a to b) in COMMON_FRACTIONS || (a to b) in NON_DATE_RATIOS)
+                if (!isBareNonDate && a != null && b != null && a in 1..31 && b in 1..31) {
                     val (monthNum, dayNum) = when {
                         a > 12 && b in 1..12 -> b to a // Unambiguous DD/MM (e.g. 25/11)
                         b > 12 && a in 1..12 -> a to b // Unambiguous MM/DD (e.g. 11/25)
-                        a in 1..12 && b in 1..31 -> a to b // Default MM/DD
+                        a in 1..12 && b in 1..12 -> if (preferDmy) (b to a) else (a to b)
                         else -> null to null
                     }
                     if (monthNum != null && dayNum != null) {
@@ -971,15 +1325,15 @@ object SmartAddParser {
             }
         }
 
-        // 7i. Weekday ("Tuesday", "next Tuesday", "by Friday", "Fri morning", "this Thu evening")
+        // 7i. Weekday ("Tuesday", "next Tuesday", "this coming Friday", "by Friday", "Fri morning", "this Thu evening")
         RX_WEEKDAY.find(input)?.let { m ->
             if (inferredDueDate == null && isUnprotected(m.range)) {
-                val mod = m.groupValues[1].lowercase()
+                val mod = m.groupValues[1].lowercase().replace(RX_MULTI_WS, " ")
                 val dow = WEEKDAY_MAP[m.groupValues[2].lowercase()]
                 val period = m.groupValues[3].lowercase()
                 if (dow != null) {
                     val d = if (mod == "next") {
-                        today.with(TemporalAdjusters.next(dow))
+                        resolveNextWeekday(today, dow, rules.nextWeekdayMode)
                     } else {
                         pendingBareWeekday = dow
                         resolveBareWeekday(today, now.toLocalTime(), dow, inferredDueTime ?: explicitDueTime)
@@ -1030,6 +1384,21 @@ object SmartAddParser {
             }
         }
 
+        // Finalize meridiem-less "remind at 5" / "alarm at 7" via resolveSmartAmPm
+        if (pendingAmbiguousRemAt.isNotEmpty()) {
+            for ((remH, remM, remKind) in pendingAmbiguousRemAt) {
+                val resolvedRemTime = resolveSmartAmPm(
+                    hour12 = remH,
+                    minute = remM,
+                    periodHint = periodHint,
+                    targetDate = explicitDueDate ?: inferredDueDate,
+                    today = today,
+                    currentTime = now.toLocalTime()
+                )
+                inferredReminders.add("%02d:%02d/$remKind".format(resolvedRemTime.hour, resolvedRemTime.minute))
+            }
+        }
+
         if (inferredDueDate == null && explicitDueDate == null && (inferredDueTime != null || explicitDueTime != null)) {
             val targetTime = explicitDueTime ?: inferredDueTime!!
             inferredDueDate = if (targetTime.isAfter(now.toLocalTime())) today else today.plusDays(1)
@@ -1041,8 +1410,12 @@ object SmartAddParser {
         var inferredPriority: Char? = null
         RX_PRIORITY_KW.find(input)?.let { m ->
             if (explicitPriority == null && isUnprotected(m.range)) {
-                val tok = m.groupValues[1].lowercase()
-                val p = if (tok == "important" || tok == "!") 'B' else 'A'
+                val tok = m.groupValues[1].lowercase().replace(RX_MULTI_WS, " ")
+                val p = when (tok) {
+                    "p3", "low priority" -> 'C'
+                    "!", "p2", "important", "medium priority" -> 'B'
+                    else -> 'A'
+                }
                 if (addSpan(m.range.first, m.range.last + 1, SpanCategory.PRIORITY, "($p)")) {
                     inferredPriority = p
                 }
@@ -1062,15 +1435,19 @@ object SmartAddParser {
             addSpan = ::addSpan
         )
 
-        // Build clean stripped title
+        // Build clean stripped title (collapsing mid-sentence orphaned commas/dashes & dangling prepositions)
         val rawTitleChars = StringBuilder()
         for (i in input.indices) {
             if (!consumedMask[i]) rawTitleChars.append(input[i])
         }
         val strippedTitle = rawTitleChars.toString()
             .replace(RX_MULTI_WS, " ")
+            .replace(RX_SPACE_BEFORE_PUNCT, "$1")
+            .replace(RX_DUP_PUNCT, "$1")
+            .replace(RX_EDGE_PUNCT, "")
             .replace(RX_LEADING_CONJ, "")
             .replace(RX_TRAILING_PREP, "")
+            .replace(RX_EDGE_PUNCT, "")
             .trim()
             .ifEmpty { input.trim() }
 
@@ -1082,10 +1459,21 @@ object SmartAddParser {
         val finalProjects = (explicitProjects + tagResult.inferredProjects).distinct()
         val finalContexts = (explicitContexts + tagResult.inferredContexts).distinct()
 
+        val effectiveRemKind = overrideReminderKind ?: leadingReminderKind
         val finalReminders = when {
             suppressReminder -> emptyList()
-            explicitReminders.isNotEmpty() || inferredReminders.isNotEmpty() -> (explicitReminders + inferredReminders).distinct()
-            hasImmediateRelativeOffset || hasLeadingReminderIntent -> listOf("0m/$leadingReminderKind")
+            explicitReminders.isNotEmpty() || inferredReminders.isNotEmpty() -> {
+                val combined = (explicitReminders + inferredReminders).distinct()
+                if (overrideReminderKind != null && explicitReminders.isEmpty()) {
+                    combined.map { spec ->
+                        val base = spec.substringBefore("/")
+                        "$base/$overrideReminderKind"
+                    }.distinct()
+                } else {
+                    combined
+                }
+            }
+            hasImmediateRelativeOffset || hasLeadingReminderIntent -> listOf("0m/$effectiveRemKind")
             finalDueDate != null && finalDueTime != null -> listOf(rules.timedReminderDefault)
             finalDueDate != null -> listOf(rules.dateOnlyReminderDefault)
             else -> emptyList()
@@ -1221,5 +1609,79 @@ object SmartAddParser {
             val nextMonth = today.plusMonths(1)
             nextMonth.withDayOfMonth(dom.coerceAtMost(nextMonth.lengthOfMonth()))
         }
+    }
+
+    private fun resolveIsDmy(dateOrder: String): Boolean = when (dateOrder.lowercase().trim()) {
+        "dmy" -> true
+        "mdy" -> false
+        else -> Locale.getDefault().country.uppercase() !in MDY_COUNTRIES
+    }
+
+    private fun resolveNextWeekday(today: LocalDate, dow: DayOfWeek, mode: String): LocalDate {
+        return if (mode.equals("next_week", ignoreCase = true)) {
+            resolveNextWeekWeekday(today, dow)
+        } else {
+            today.with(TemporalAdjusters.next(dow))
+        }
+    }
+
+    private fun resolveNextWeekWeekday(today: LocalDate, dow: DayOfWeek): LocalDate {
+        val nextMonday = today.with(TemporalAdjusters.next(DayOfWeek.MONDAY))
+        return nextMonday.with(TemporalAdjusters.nextOrSame(dow))
+    }
+
+    private fun normalizeOrdinalCode(raw: String): String? = when (raw.lowercase()) {
+        "1st", "first" -> "1st"
+        "2nd", "second" -> "2nd"
+        "3rd", "third" -> "3rd"
+        "4th", "fourth" -> "4th"
+        "last" -> "last"
+        else -> null
+    }
+
+    private fun resolveOrdinalWeekdayInMonth(
+        today: LocalDate,
+        ordCode: String,
+        dow: DayOfWeek,
+        nextMonthOnly: Boolean
+    ): LocalDate {
+        val adjuster = when (ordCode) {
+            "1st" -> TemporalAdjusters.dayOfWeekInMonth(1, dow)
+            "2nd" -> TemporalAdjusters.dayOfWeekInMonth(2, dow)
+            "3rd" -> TemporalAdjusters.dayOfWeekInMonth(3, dow)
+            "4th" -> TemporalAdjusters.dayOfWeekInMonth(4, dow)
+            else -> TemporalAdjusters.lastInMonth(dow)
+        }
+        if (nextMonthOnly) {
+            return today.plusMonths(1).withDayOfMonth(1).with(adjuster)
+        }
+        val thisMonth = today.withDayOfMonth(1).with(adjuster)
+        return if (!thisMonth.isBefore(today)) {
+            thisMonth
+        } else {
+            today.plusMonths(1).withDayOfMonth(1).with(adjuster)
+        }
+    }
+
+    private fun resolveNextOfWeekdays(today: LocalDate, days: Set<DayOfWeek>): LocalDate {
+        var candidate = today
+        for (i in 0 until 7) {
+            if (candidate.dayOfWeek in days) return candidate
+            candidate = candidate.plusDays(1)
+        }
+        return today.plusDays(1)
+    }
+
+    private fun parseMonthDaySimple(text: String, today: LocalDate): LocalDate? {
+        val m = RX_MONTH_DAY.matchEntire(text.trim()) ?: return null
+        val mName = m.groupValues[1].ifEmpty { m.groupValues[4] }.lowercase()
+        val dNum = (m.groupValues[2].ifEmpty { m.groupValues[3] }).toIntOrNull() ?: return null
+        val monthNum = MONTH_MAP[mName] ?: return null
+        if (dNum !in 1..31) return null
+        var candidate = runCatching { LocalDate.of(today.year, monthNum, dNum) }.getOrNull() ?: return null
+        if (candidate.isBefore(today)) {
+            candidate = runCatching { LocalDate.of(today.year + 1, monthNum, dNum) }.getOrNull() ?: return null
+        }
+        return candidate
     }
 }

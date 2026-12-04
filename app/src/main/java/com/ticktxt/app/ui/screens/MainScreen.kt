@@ -484,13 +484,13 @@ fun MainScreen(
             val isDeferred = task.thresholdDate != null && task.thresholdDate!!.isAfter(todayDate)
             when {
                 matchedTaskIds != null -> true
-                activeFilter == "open" -> !task.isCompleted && !isDeferred
-                activeFilter == "due" -> !task.isCompleted && !isDeferred && task.dueDate != null
-                activeFilter == "deferred" -> !task.isCompleted && isDeferred
+                activeFilter == "open" -> !task.isCompleted && !task.isHidden && !isDeferred
+                activeFilter == "due" -> !task.isCompleted && !task.isHidden && !isDeferred && task.dueDate != null
+                activeFilter == "deferred" -> !task.isCompleted && !task.isHidden && isDeferred
                 activeFilter == "done" -> task.isCompleted
                 activeFilter == "archive" -> false
-                activeFilter.startsWith("+") -> task.projects.contains(activeFilter.drop(1))
-                activeFilter.startsWith("@") -> task.contexts.contains(activeFilter.drop(1))
+                activeFilter.startsWith("+") -> !task.isHidden && task.projects.contains(activeFilter.drop(1))
+                activeFilter.startsWith("@") -> !task.isHidden && task.contexts.contains(activeFilter.drop(1))
                 else -> true
             }
         }.sortedWith(taskComparator)
@@ -609,13 +609,13 @@ fun MainScreen(
     }
     val activeOpenCount = remember(tasks, todayDate) {
         tasks.count {
-            !it.isBlankOrComment && !it.isCompleted &&
+            !it.isBlankOrComment && !it.isHidden && !it.isCompleted &&
                 (it.thresholdDate == null || !it.thresholdDate!!.isAfter(todayDate))
         }
     }
     val deferredCount = remember(tasks, todayDate) {
         tasks.count {
-            !it.isBlankOrComment && !it.isCompleted &&
+            !it.isBlankOrComment && !it.isHidden && !it.isCompleted &&
                 it.thresholdDate != null && it.thresholdDate!!.isAfter(todayDate)
         }
     }
@@ -751,7 +751,7 @@ fun MainScreen(
                                     ) {
                                         val allTabCount = tasks.count { !it.isBlankOrComment }
                                         val dueTabCount = tasks.count {
-                                            !it.isBlankOrComment && !it.isCompleted && it.dueDate != null &&
+                                            !it.isBlankOrComment && !it.isHidden && !it.isCompleted && it.dueDate != null &&
                                                 (it.thresholdDate == null || !it.thresholdDate!!.isAfter(todayDate))
                                         }
                                         val doneTabCount = tasks.count { !it.isBlankOrComment && it.isCompleted }
@@ -1795,6 +1795,7 @@ fun MainScreen(
                 quickTagChips = quickTagChips,
                 availableNoteNames = notes.map { it.filename },
                 defaultTimedReminder = settings.defaultTimedReminder,
+                activeRules = activeRules,
                 currentNow = currentNow,
                 fontSizeSp = fontScaleSp,
                 onDraftChange = { viewModel.updateEditingTaskDraft(it) },

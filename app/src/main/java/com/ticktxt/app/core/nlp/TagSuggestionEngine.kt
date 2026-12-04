@@ -51,6 +51,49 @@ object TagSuggestionEngine {
         "home", "office", "work", "shop", "store", "errands", "phone", "call"
     )
 
+    private val NON_PLACE_ABSTRACT_WORDS = setOf(
+        "risk", "stake", "scale", "best", "least", "most", "once", "random", "peace",
+        "fault", "hand", "ease", "large", "rest", "odds", "bay", "length", "will", "speed",
+        "progress", "hold", "track", "fire", "top", "board", "general", "detail", "details",
+        "mind", "touch", "sync", "case", "fact", "charge", "budget", "list", "backlog",
+        "login", "coffee", "lunch", "dinner", "breakfast", "tea", "meeting", "email",
+        "issue", "bug", "error", "code", "file", "doc", "page", "link", "data", "status",
+        "draft", "plan", "idea", "version", "update", "change", "end", "start", "beginning",
+        "middle", "bottom", "side", "point", "moment", "rate", "cost", "price", "value",
+        "level", "stage", "phase", "step", "check", "review", "request", "feedback",
+        "question", "answer", "report", "order", "payment", "account", "profile", "screen",
+        "button", "dialog", "form", "table", "field", "menu", "tab", "bar", "view", "mode",
+        "type", "kind", "sort", "way", "sense", "effect", "practice", "theory", "short",
+        "brief", "full", "total", "average", "person", "public", "private", "advance"
+    )
+
+    private val KNOWN_PLACES_AND_MEDIA = setOf(
+        "home", "office", "factory", "warehouse", "kitchen", "garage", "studio", "campus",
+        "school", "college", "clinic", "hospital", "pharmacy", "airport", "station", "gym",
+        "library", "bank", "store", "shop", "market", "supermarket", "mall", "cafe",
+        "restaurant", "hotel", "park", "beach", "salon", "dentist", "doctor", "vet",
+        "portal", "desk", "laptop", "computer", "pc", "phone", "mobile", "car", "train",
+        "bus", "flight", "slack", "teams", "zoom", "meet", "discord", "whatsapp", "telegram",
+        "email", "gmail", "outlook", "github", "gitlab", "jira", "linear", "notion", "figma",
+        "online", "web", "site", "church", "temple", "mosque", "lab", "workshop", "depot",
+        "yard", "dock", "lobby", "reception", "hall", "room", "basement", "attic", "garden",
+        "balcony", "terrace", "roof", "bakery", "downtown", "hq"
+    )
+
+    private val GENERIC_NON_PROJECT_NOUNS = setOf(
+        "bug", "bugs", "issue", "issues", "error", "errors", "crash", "book", "books",
+        "email", "emails", "mail", "message", "messages", "text", "status", "list",
+        "file", "files", "doc", "docs", "document", "page", "pages", "link", "links",
+        "url", "code", "data", "info", "detail", "details", "update", "updates", "change",
+        "changes", "plan", "plans", "idea", "ideas", "form", "forms", "draft", "drafts",
+        "version", "test", "tests", "job", "project", "projects", "progress", "risk",
+        "hold", "feedback", "comment", "comments", "reply", "question", "questions",
+        "answer", "ticket", "tickets", "pr", "branch", "commit", "feature", "fix", "patch",
+        "log", "logs", "config", "setting", "settings", "account", "password", "login",
+        "profile", "screen", "button", "copy", "check", "meeting", "coffee", "lunch",
+        "dinner", "breakfast", "water", "tea", "food", "name", "number", "date", "line"
+    )
+
     private val VERB_TO_MEDIUM_CONTEXT = linkedMapOf(
         // @phone
         "call" to ("phone" to 0.78),
@@ -137,10 +180,6 @@ object TagSuggestionEngine {
 
     private val SPATIAL_PREP_REGEX = Regex(
         "\\b(?:at|in|on|from|via|over)\\s+(?:the\\s+|a\\s+|an\\s+|my\\s+|our\\s+)?([A-Za-z][A-Za-z0-9_-]{2,24})\\b",
-        RegexOption.IGNORE_CASE
-    )
-    private val ARTICLE_PREP_REGEX = Regex(
-        "\\b(?:at|in|on|from|via|over)\\s+(?:the|a|an|my|our)\\s+",
         RegexOption.IGNORE_CASE
     )
     private val VERB_OBJECT_REGEX = Regex(
@@ -243,12 +282,23 @@ object TagSuggestionEngine {
         }
 
         // Spatial/medium prepositions: "at factory" -> @factory, "via slack" -> @slack, "from clinic" -> @clinic
+        // Guards against stripping idiomatic English ("at risk", "in progress", "on hold", "over coffee", "from Alex").
         SPATIAL_PREP_REGEX.findAll(input).forEach { m ->
             if (isUnprotectedRange(m.range)) {
-                val candidateCtx = m.groupValues[1].lowercase()
+                val rawCandidate = m.groupValues[1]
+                val candidateCtx = rawCandidate.lowercase()
                 val prep = m.value.substringBefore(" ").lowercase()
-                val hasArticle = ARTICLE_PREP_REGEX.containsMatchIn(m.value)
-                if (candidateCtx !in NON_ENTITY_WORDS && (prep == "at" || prep == "via" || prep == "from" || prep == "over" || hasArticle)) {
+                if (candidateCtx in NON_ENTITY_WORDS || candidateCtx in NON_PLACE_ABSTRACT_WORDS) {
+                    return@forEach
+                }
+                val isCapitalized = rawCandidate.firstOrNull()?.isUpperCase() == true
+                val isKnownPlaceOrMedia = candidateCtx in rules.knownContexts || candidateCtx in KNOWN_PLACES_AND_MEDIA
+                val shouldStripAndAutoApply = when (prep) {
+                    "at", "via" -> isKnownPlaceOrMedia || !isCapitalized
+                    "from", "over", "in", "on" -> isKnownPlaceOrMedia
+                    else -> false
+                }
+                if (shouldStripAndAutoApply) {
                     if (addSpan(m.range.first, m.range.last + 1, SpanCategory.CONTEXT, "@$candidateCtx", true)) {
                         addContext(candidateCtx, 0.92, "place:$prep", m.range.first, m.range.last + 1, strip = true)
                     }
@@ -405,7 +455,12 @@ object TagSuggestionEngine {
                 val objWord = objGroup.value.lowercase()
                 val objRange = objGroup.range
                 if (objWord !in NON_ENTITY_WORDS && objWord !in topContextNames && isUnprotectedRange(objRange)) {
-                    addProject(objWord, 0.66, "object:$objWord", objRange.first, objRange.last + 1)
+                    if (objWord in GENERIC_NON_PROJECT_NOUNS) {
+                        // Downgrade generic nouns ("fix bug", "read book") to non-auto suggestion only
+                        addProject(objWord, 0.30, "object:$objWord", objRange.first, objRange.last + 1)
+                    } else {
+                        addProject(objWord, 0.66, "object:$objWord", objRange.first, objRange.last + 1)
+                    }
                 }
             }
         }
@@ -416,7 +471,11 @@ object TagSuggestionEngine {
                 val topicWord = topicGroup.value.lowercase()
                 val topicRange = topicGroup.range
                 if (topicWord !in NON_ENTITY_WORDS && topicWord !in topContextNames && isUnprotectedRange(topicRange)) {
-                    addProject(topicWord, 0.62, "topic:$topicWord", topicRange.first, topicRange.last + 1)
+                    if (topicWord in GENERIC_NON_PROJECT_NOUNS) {
+                        addProject(topicWord, 0.28, "topic:$topicWord", topicRange.first, topicRange.last + 1)
+                    } else {
+                        addProject(topicWord, 0.62, "topic:$topicWord", topicRange.first, topicRange.last + 1)
+                    }
                 }
             }
         }

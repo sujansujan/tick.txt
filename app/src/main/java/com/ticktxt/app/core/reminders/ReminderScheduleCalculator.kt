@@ -66,7 +66,7 @@ object ReminderScheduleCalculator {
         defaultMaxSnoozes: Int = 5,
         snoozeStore: SnoozeStateStore? = null
     ): List<ScheduledReminderInstance> {
-        if (task.isCompleted || task.isBlankOrComment) return emptyList()
+        if (task.isCompleted || task.isBlankOrComment || task.isHidden) return emptyList()
 
         val zone = now.zone
         val results = mutableListOf<ScheduledReminderInstance>()

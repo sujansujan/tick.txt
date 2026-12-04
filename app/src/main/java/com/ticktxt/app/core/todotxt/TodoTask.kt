@@ -35,9 +35,13 @@ data class TodoTask(
     val isDirty: Boolean = false
 ) {
     val isBlankOrComment: Boolean
-        get() = rawLine.isBlank()
+        get() = rawLine.isBlank() || rawLine.trimStart().startsWith("#")
 
-    /** Human-readable task description excluding +project, @context, and known metadata tags. */
+    /** Standard todo.txt `h:1` hidden task extension (used by Simpletask/Sleek). */
+    val isHidden: Boolean
+        get() = getTagValue("h")?.trim() == "1"
+
+    /** Human-readable task description excluding +project, @context, and metadata tags. */
     val description: String
         get() = bodyTokens.filterIsInstance<RawToken.Word>().joinToString(" ") { it.rawText }
 
@@ -55,10 +59,10 @@ data class TodoTask(
         get() = bodyTokens.filterIsInstance<RawToken.KeyValue>()
 
     fun getTagValue(key: String): String? =
-        keyValues.firstOrNull { it.key.equals(key, ignoreCase = false) }?.value
+        keyValues.firstOrNull { it.key.equals(key, ignoreCase = true) }?.value
 
     fun getTagValues(key: String): List<String> =
-        keyValues.filter { it.key.equals(key, ignoreCase = false) }.map { it.value }
+        keyValues.filter { it.key.equals(key, ignoreCase = true) }.map { it.value }
 
     val dueDate: LocalDate?
         get() = getTagValue("due")?.let { TodoParser.parseDateOrNull(it.substringBefore('T')) }
@@ -86,7 +90,7 @@ data class TodoTask(
         get() = getTagValues("note")
 
     val customKeyValues: List<RawToken.KeyValue>
-        get() = keyValues.filter { it.key !in KNOWN_METADATA_KEYS }
+        get() = keyValues.filter { it.key.lowercase() !in KNOWN_METADATA_KEYS }
 
     /**
      * Stable content identity hash (ignoring completion status and line number)
@@ -107,6 +111,6 @@ data class TodoTask(
         }
 
     companion object {
-        val KNOWN_METADATA_KEYS = setOf("due", "duetime", "t", "dur", "rec", "rem", "note", "pri", "gcal")
+        val KNOWN_METADATA_KEYS = setOf("due", "duetime", "t", "dur", "rec", "rem", "note", "pri", "gcal", "h")
     }
 }

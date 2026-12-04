@@ -190,7 +190,7 @@ class TickAsciiWidgetProvider : AppWidgetProvider() {
 
             val openTasks = runCatching { repo.loadTasks() }.getOrDefault(emptyList())
                 .filter {
-                    !it.isBlankOrComment && !it.isCompleted &&
+                    !it.isBlankOrComment && !it.isHidden && !it.isCompleted &&
                         (it.thresholdDate == null || !it.thresholdDate!!.isAfter(today))
                 }
                 .sortedWith(

@@ -420,8 +420,14 @@ class TickViewModel(application: Application) : AndroidViewModel(application) {
     }
 
     fun learnRuleFromSavedTask(task: TodoTask, dismissed: Set<String> = emptySet()) {
-        val currentRulesText = _uiState.value.rulesText
-        val updatedRules = RulesEngine.learnFromTask(currentRulesText, task, dismissed)
+        val snap = _uiState.value
+        val currentRulesText = snap.rulesText
+        val updatedRules = RulesEngine.learnFromTask(
+            existingContent = currentRulesText,
+            task = task,
+            dismissedTags = dismissed,
+            historicalModel = snap.activeRules.historicalModel
+        )
         if (updatedRules != currentRulesText) {
             _uiState.update { it.copy(rulesText = updatedRules) }
             scheduleRulesRecompute()
@@ -564,7 +570,7 @@ class TickViewModel(application: Application) : AndroidViewModel(application) {
         var movedCount = 0
         val updated = currentList.map { task ->
             val d = task.dueDate
-            val isOverdue = !task.isBlankOrComment && !task.isCompleted && d != null && (
+            val isOverdue = !task.isBlankOrComment && !task.isHidden && !task.isCompleted && d != null && (
                 d.isBefore(today) ||
                     (d == today && task.dueTime != null && LocalDateTime.of(d, task.dueTime!!).isBefore(now))
                 )

@@ -40,7 +40,9 @@ import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.ticktxt.app.core.nlp.RecognizedSpan
 import com.ticktxt.app.core.nlp.SmartAddParseResult
+import com.ticktxt.app.core.nlp.SmartAddParser
 import com.ticktxt.app.core.nlp.SpanCategory
+import com.ticktxt.app.core.nlp.TickRulesConfig
 import com.ticktxt.app.core.notes.NoteFile
 import com.ticktxt.app.core.storage.ConflictSnapshot
 import com.ticktxt.app.core.todotxt.TodoParser
@@ -632,6 +634,7 @@ fun EditTaskDialog(
     quickTagChips: List<String>,
     availableNoteNames: List<String> = emptyList(),
     defaultTimedReminder: String,
+    activeRules: TickRulesConfig = TickRulesConfig(),
     currentNow: LocalDateTime,
     fontSizeSp: Int,
     onDraftChange: (String) -> Unit,
@@ -915,6 +918,25 @@ fun EditTaskDialog(
 
                 AsciiBoxActionRow(
                     actions = listOf(
+                        Triple("[~ Parse]", palette.priorityB) {
+                            val current = TodoParser.parseLine(editingTaskDraft, target.lineNumber)
+                            val nlpInput = buildString {
+                                if (current.priority != null) append("(${current.priority}) ")
+                                append(current.fullBody)
+                            }.trim()
+                            if (nlpInput.isNotEmpty()) {
+                                val parsed = SmartAddParser.parse(nlpInput, currentNow, activeRules)
+                                if (!parsed.isNoteCapture) {
+                                    val rebuilt = TodoParser.parseLine(parsed.formattedTodoLine, target.lineNumber).copy(
+                                        isCompleted = current.isCompleted,
+                                        completionDate = current.completionDate,
+                                        creationDate = current.creationDate ?: currentNow.toLocalDate(),
+                                        isDirty = true
+                                    )
+                                    onDraftChange(TodoParser.serializeLine(rebuilt))
+                                }
+                            }
+                        },
                         Triple(if (isTargetGcalSynced) "[# Synced]" else "[# GCal]", palette.contextTag) {
                             onSyncGcal(TodoParser.parseLine(editingTaskDraft, target.lineNumber))
                         },
@@ -922,9 +944,9 @@ fun EditTaskDialog(
                             val reParsed = TodoParser.parseLine(editingTaskDraft, target.lineNumber).copy(isDirty = true)
                             onSave(reParsed)
                         },
-                        Triple("[X Delete]", palette.priorityA, onDelete)
+                        Triple("[X Del]", palette.priorityA, onDelete)
                     ),
-                    fontSizeSp = (fontSizeSp - 1).coerceAtLeast(12)
+                    fontSizeSp = (fontSizeSp - 2).coerceAtLeast(11)
                 )
                 AsciiHorizontalBorder()
             }

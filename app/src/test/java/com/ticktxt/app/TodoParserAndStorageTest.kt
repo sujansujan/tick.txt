@@ -145,4 +145,77 @@ class TodoParserAndStorageTest {
         assertEquals(2, listed.size)
         assertTrue(listed.any { it.filename == "scratch.txt" && !it.isMarkdown })
     }
+
+    @Test
+    fun `hardened todo_txt parser handles trailing punctuation, numeric plus, prose colons, comments, hidden tasks, case-insensitive tags, and completed priority`() {
+        // Trailing punctuation on +project, @context, due: stays lossless while parsing clean values
+        val punctLine = "2026-11-01 call Bob +work, @office. due:2026-11-05,"
+        val punctTask = TodoParser.parseLine(punctLine)
+        assertEquals(listOf("work"), punctTask.projects)
+        assertEquals(listOf("office"), punctTask.contexts)
+        assertEquals(LocalDate.of(2026, 11, 5), punctTask.dueDate)
+        assertEquals(punctLine, TodoParser.serializeLine(punctTask))
+
+        // Numeric +1 / +50% / phone numbers and @14:00 are words, not tags
+        val numLine = "2026-11-01 dial +9779801234567 and add +1 or +50% @14:00 +realproj"
+        val numTask = TodoParser.parseLine(numLine)
+        assertEquals(listOf("realproj"), numTask.projects)
+        assertTrue(numTask.contexts.isEmpty())
+        assertTrue(numTask.description.contains("+9779801234567"))
+        assertTrue(numTask.description.contains("+50%"))
+
+        // Prose colons stay in description while real note:file.md links remain metadata
+        val proseTask = TodoParser.parseLine("2026-11-01 re:invoice ratio:3:1 note:check note:plan.md")
+        assertEquals("re:invoice ratio:3:1 note:check", proseTask.description)
+        assertEquals(listOf("plan.md"), proseTask.linkedNotes)
+
+        // Comments (# ...) and hidden tasks (h:1)
+        assertTrue(TodoParser.parseLine("# Section Header").isBlankOrComment)
+        val hiddenTask = TodoParser.parseLine("2026-11-01 secret chore h:1")
+        assertTrue(hiddenTask.isHidden)
+
+        // Case-insensitive tag lookup and update
+        val upperTag = TodoParser.parseLine("2026-11-01 ship app DUE:2026-11-10 REC:+1w")
+        assertEquals(LocalDate.of(2026, 11, 10), upperTag.dueDate)
+        assertEquals("+1w", upperTag.recurrenceSpec)
+        val replaced = TodoParser.withUpdatedTag(upperTag, "due", "2026-11-12")
+        assertEquals(1, replaced.keyValues.count { it.key.equals("due", ignoreCase = true) })
+        assertEquals(LocalDate.of(2026, 11, 12), replaced.dueDate)
+
+        // Third-party completed task with inline priority `x (A) ...`
+        val thirdPartyDone = TodoParser.parseLine("x (A) 2026-11-02 2026-11-01 finished task +work")
+        assertTrue(thirdPartyDone.isCompleted)
+        assertEquals('A', thirdPartyDone.priority)
+        assertEquals(LocalDate.of(2026, 11, 2), thirdPartyDone.completionDate)
+        assertEquals(LocalDate.of(2026, 11, 1), thirdPartyDone.creationDate)
+        val reopened = TodoParser.markIncomplete(thirdPartyDone)
+        assertEquals('A', reopened.priority)
+        assertFalse(reopened.isCompleted)
+    }
+
+    @Test
+    fun `extended recurrence supports multi-weekday lists, ordinal monthly weekdays, and end-of-month clamping`() {
+        // Multi-weekday: Mon Nov 2 -> Wed Nov 4 -> Fri Nov 6 -> Mon Nov 9
+        val mwf = RecurrenceCalculator.parseRule("mon,wed,fri")!!
+        val mon = LocalDate.of(2026, 11, 2)
+        val wed = RecurrenceCalculator.advanceDate(mon, mwf)
+        assertEquals(LocalDate.of(2026, 11, 4), wed)
+        val fri = RecurrenceCalculator.advanceDate(wed, mwf)
+        assertEquals(LocalDate.of(2026, 11, 6), fri)
+        assertEquals(LocalDate.of(2026, 11, 9), RecurrenceCalculator.advanceDate(fri, mwf))
+
+        // Ordinal monthly weekday: 1st Monday and last Friday
+        val firstMon = RecurrenceCalculator.parseRule("+1st-mon")!!
+        assertEquals(LocalDate.of(2026, 12, 7), RecurrenceCalculator.advanceDate(LocalDate.of(2026, 11, 2), firstMon))
+        val lastFri = RecurrenceCalculator.parseRule("+last-fri")!!
+        assertEquals(LocalDate.of(2026, 12, 25), RecurrenceCalculator.advanceDate(LocalDate.of(2026, 11, 27), lastFri))
+
+        // End-of-month clamping: Jan 31 -> Feb 28 -> Mar 31 -> Apr 30
+        val eom = RecurrenceCalculator.parseRule("+eom")!!
+        val feb = RecurrenceCalculator.advanceDate(LocalDate.of(2026, 1, 31), eom)
+        assertEquals(LocalDate.of(2026, 2, 28), feb)
+        val mar = RecurrenceCalculator.advanceDate(feb, eom)
+        assertEquals(LocalDate.of(2026, 3, 31), mar)
+        assertEquals(LocalDate.of(2026, 4, 30), RecurrenceCalculator.advanceDate(mar, eom))
+    }
 }

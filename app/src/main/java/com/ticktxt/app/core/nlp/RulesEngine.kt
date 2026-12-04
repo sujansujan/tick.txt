@@ -75,6 +75,8 @@ data class TickRulesConfig(
     val dailyDigestTime: LocalTime? = null,
     val snoozePresets: List<String> = listOf("5m", "15m", "1h", "tomorrow_morning"),
     val maxSnoozes: Int = 5,
+    val dateOrder: String = "auto", // "auto" | "dmy" | "mdy"
+    val nextWeekdayMode: String = "upcoming", // "upcoming" | "next_week"
     val keywordToProject: Map<String, String> = DEFAULT_PROJECT_RULES,
     val phraseToContext: Map<String, String> = DEFAULT_CONTEXT_RULES,
     val wordToContext: Map<String, String> = emptyMap(),
@@ -223,6 +225,8 @@ data class TickRulesConfig(
             eod = 17:00
             snooze_presets = 5m, 15m, 1h, tomorrow_morning
             max_snoozes = 5
+            # date_order = auto        # auto | dmy | mdy
+            # next_weekday = upcoming  # upcoming | next_week
 
             [projects]
             mum, mom, dad, sister, brother, parents, family -> +family
@@ -256,7 +260,14 @@ data class TickRulesConfig(
             "mon", "tue", "tues", "wed", "thu", "thurs", "fri", "sat", "sun",
             "task", "todo", "new", "some", "any", "all", "more", "most", "very", "just",
             "stuff", "thing", "things", "something", "everything", "nothing", "someone",
-            "everyone", "anyone", "people", "again", "back", "still", "soon", "here", "there"
+            "everyone", "anyone", "people", "again", "back", "still", "soon", "here", "there",
+            // Generic meta-nouns that shouldn't pollute tick.rules.txt
+            "bug", "bugs", "issue", "issues", "error", "errors", "book", "books",
+            "message", "messages", "status", "list", "file", "files", "doc", "docs",
+            "page", "pages", "link", "links", "code", "data", "info", "detail", "details",
+            "change", "changes", "idea", "ideas", "form", "draft", "version", "job",
+            "project", "progress", "risk", "hold", "feedback", "comment", "reply",
+            "question", "answer", "ticket", "branch", "feature", "patch", "config"
         )
     }
 }
@@ -276,10 +287,39 @@ object RulesEngine {
         "bed", "red", "fed", "med", "wed", "need", "feed", "seed", "speed"
     )
 
+    private val SILENT_E_STEMS = mapOf(
+        "updat" to "update", "schedul" to "schedule", "invoic" to "invoice",
+        "releas" to "release", "configur" to "configure", "organiz" to "organize",
+        "prepar" to "prepare", "complet" to "complete", "creat" to "create",
+        "delet" to "delete", "replac" to "replace", "merg" to "merge",
+        "compil" to "compile", "resolv" to "resolve", "archiv" to "archive",
+        "upgrad" to "upgrade", "migrat" to "migrate", "bak" to "bake",
+        "shar" to "share", "fil" to "file", "clos" to "close",
+        "mov" to "move", "sav" to "save", "pric" to "price",
+        "hav" to "have", "mak" to "make", "writ" to "write",
+        "tak" to "take", "giv" to "give", "us" to "use",
+        "invit" to "invite", "notic" to "notice", "manag" to "manage",
+        "stor" to "store", "serv" to "serve", "chang" to "change",
+        "charg" to "charge", "purchas" to "purchase", "subscrib" to "subscribe"
+    )
+
+    private fun cleanStrippedStem(stem: String): String {
+        SILENT_E_STEMS[stem]?.let { return it }
+        // Collapse doubled terminal consonant after -ing / -ed (e.g., "runn" -> "run", "plann" -> "plan")
+        if (stem.length >= 4) {
+            val last = stem.last()
+            val prev = stem[stem.length - 2]
+            if (last == prev && last.isLetter() && last !in "aeioulsz") {
+                return stem.dropLast(1)
+            }
+        }
+        return stem
+    }
+
     /**
      * Fast, conservative English normalizer/stemmer so plurals and inflections
      * ("invoices" -> "invoice", "groceries" -> "grocery", "deployed" -> "deploy",
-     * "meetings" -> "meeting") match rules and history reliably without over-stemming.
+     * "running" -> "run", "updating" -> "update") match rules and history reliably.
      */
     fun normalizeStem(rawWord: String): String {
         val w = rawWord.lowercase().trim()
@@ -291,9 +331,9 @@ object RulesEngine {
             w.endsWith("s") && !w.endsWith("ss") && !w.endsWith("us") && !w.endsWith("is") && w.length >= 4 ->
                 w.dropLast(1)
             w.endsWith("ing") && w.length >= 6 && w !in NON_STEM_SUFFIXES ->
-                w.dropLast(3)
+                cleanStrippedStem(w.dropLast(3))
             w.endsWith("ed") && w.length >= 5 && !w.endsWith("eed") && w !in NON_STEM_SUFFIXES ->
-                w.dropLast(2)
+                cleanStrippedStem(w.dropLast(2))
             else -> w
         }
     }
@@ -319,6 +359,8 @@ object RulesEngine {
         var dailyDigest: LocalTime? = null
         var snoozePresets = listOf("5m", "15m", "1h", "tomorrow_morning")
         var maxSnoozes = 5
+        var dateOrder = "auto"
+        var nextWeekdayMode = "upcoming"
 
         val projects = LinkedHashMap<String, String>(TickRulesConfig.DEFAULT_PROJECT_RULES)
         val contexts = LinkedHashMap<String, String>(TickRulesConfig.DEFAULT_CONTEXT_RULES)
@@ -349,6 +391,14 @@ object RulesEngine {
                             "daily_digest" -> parseTime(v)?.let { dailyDigest = it }
                             "snooze_presets" -> snoozePresets = v.split(",").map { it.trim() }.filter { it.isNotEmpty() }
                             "max_snoozes" -> v.toIntOrNull()?.let { maxSnoozes = it }
+                            "date_order" -> {
+                                val normalizedOrder = v.lowercase().trim()
+                                if (normalizedOrder in setOf("auto", "dmy", "mdy")) dateOrder = normalizedOrder
+                            }
+                            "next_weekday" -> {
+                                val normalizedMode = v.lowercase().trim()
+                                if (normalizedMode in setOf("upcoming", "next_week")) nextWeekdayMode = normalizedMode
+                            }
                         }
                     }
                 }
@@ -391,6 +441,8 @@ object RulesEngine {
             dailyDigestTime = dailyDigest,
             snoozePresets = snoozePresets,
             maxSnoozes = maxSnoozes,
+            dateOrder = dateOrder,
+            nextWeekdayMode = nextWeekdayMode,
             keywordToProject = projects,
             phraseToContext = contexts
         )
@@ -522,15 +574,17 @@ object RulesEngine {
 
     /**
      * Layer 4 Feedback Learning:
-     * When the user saves or tags a task with a `+project`, extracts the cleanest topic noun
-     * (never stopwords or already-covered stems) and appends the mapping to `tick.rules.txt`.
-     * Context rules are only persisted when a clean spatial/medium phrase wasn't already covered,
-     * avoiding bare-word pollution.
+     * When the user saves a task with a `+project`, extracts the cleanest topic noun
+     * (never stopwords, generic meta-nouns, or already-covered stems) and appends the
+     * mapping to `tick.rules.txt`. When `historicalModel` is provided, requires prior
+     * confirmation (≥ 2nd task carrying the same word + project pair) so one-off tasks
+     * never pollute `tick.rules.txt`.
      */
     fun learnFromTask(
         existingContent: String,
         task: TodoTask,
-        dismissedTags: Set<String> = emptySet()
+        dismissedTags: Set<String> = emptySet(),
+        historicalModel: HistoricalTagModel? = null
     ): String {
         val candidateWords = tokenizeForLearning(task.description)
         val primaryWord = candidateWords.firstOrNull() ?: return existingContent
@@ -547,7 +601,17 @@ object RulesEngine {
             primaryStem !in existingProjStems &&
             !primaryWord.equals(firstProj, ignoreCase = true)
         ) {
-            updated = appendLearnedProjectRule(updated, primaryWord, firstProj)
+            val projLower = firstProj.lowercase()
+            val confirmedByHistory = if (historicalModel == null) {
+                true
+            } else {
+                val exactPrior = historicalModel.tokenToProject[primaryWord]?.get(projLower) ?: 0.0
+                val stemPrior = historicalModel.tokenToProject[primaryStem]?.get(projLower) ?: 0.0
+                maxOf(exactPrior, stemPrior) >= 1.0
+            }
+            if (confirmedByHistory) {
+                updated = appendLearnedProjectRule(updated, primaryWord, firstProj)
+            }
         }
 
         return updated

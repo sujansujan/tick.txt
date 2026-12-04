@@ -1262,7 +1262,8 @@ object SmartAddParser {
                     rawYear < 100 -> 2000 + rawYear
                     else -> rawYear
                 }
-                val isBareNonDate = explicitYear == null && prep.isEmpty() && a != null && b != null &&
+                val hasLeadingZero = m.groupValues[2].startsWith("0") || m.groupValues[3].startsWith("0")
+                val isBareNonDate = !hasLeadingZero && explicitYear == null && prep.isEmpty() && a != null && b != null &&
                     ((a to b) in COMMON_FRACTIONS || (a to b) in NON_DATE_RATIOS)
                 if (!isBareNonDate && a != null && b != null && a in 1..31 && b in 1..31) {
                     val (monthNum, dayNum) = when {

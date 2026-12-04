@@ -587,31 +587,38 @@ object RulesEngine {
         historicalModel: HistoricalTagModel? = null
     ): String {
         val candidateWords = tokenizeForLearning(task.description)
-        val primaryWord = candidateWords.firstOrNull() ?: return existingContent
-        val primaryStem = normalizeStem(primaryWord)
+        if (candidateWords.isEmpty()) return existingContent
 
         var updated = existingContent
         val currentParsed = parse(existingContent)
         val existingProjStems = currentParsed.keywordToProject.keys.map { normalizeStem(it) }.toSet()
 
-        val firstProj = task.projects.firstOrNull { "+$it" !in dismissedTags }
-        if (
-            firstProj != null &&
-            primaryWord !in currentParsed.keywordToProject &&
-            primaryStem !in existingProjStems &&
-            !primaryWord.equals(firstProj, ignoreCase = true)
-        ) {
-            val projLower = firstProj.lowercase()
-            val confirmedByHistory = if (historicalModel == null) {
-                true
-            } else {
-                val exactPrior = historicalModel.tokenToProject[primaryWord]?.get(projLower) ?: 0.0
-                val stemPrior = historicalModel.tokenToProject[primaryStem]?.get(projLower) ?: 0.0
-                maxOf(exactPrior, stemPrior) >= 1.0
+        val firstProj = task.projects.firstOrNull { "+$it" !in dismissedTags } ?: return existingContent
+        val projLower = firstProj.lowercase()
+
+        val chosenWord = if (historicalModel == null) {
+            candidateWords.firstOrNull { w ->
+                val stem = normalizeStem(w)
+                w !in currentParsed.keywordToProject &&
+                    stem !in existingProjStems &&
+                    !w.equals(firstProj, ignoreCase = true)
             }
-            if (confirmedByHistory) {
-                updated = appendLearnedProjectRule(updated, primaryWord, firstProj)
+        } else {
+            // Find the strongest topic word confirmed by prior history for this project
+            candidateWords.firstOrNull { w ->
+                val stem = normalizeStem(w)
+                if (w in currentParsed.keywordToProject || stem in existingProjStems || w.equals(firstProj, ignoreCase = true)) {
+                    false
+                } else {
+                    val exactPrior = historicalModel.tokenToProject[w]?.get(projLower) ?: 0.0
+                    val stemPrior = historicalModel.tokenToProject[stem]?.get(projLower) ?: 0.0
+                    maxOf(exactPrior, stemPrior) >= 1.0
+                }
             }
+        }
+
+        if (chosenWord != null) {
+            updated = appendLearnedProjectRule(updated, chosenWord, firstProj)
         }
 
         return updated
